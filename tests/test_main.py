@@ -34,7 +34,7 @@ def fake_index(monkeypatch):
     monkeypatch.setattr(wop_main, "fetch_index", fake_fetch)
 
 
-def test_four_tools_registered():
+def test_five_tools_registered():
     tools = asyncio.run(wop_main.mcp.list_tools())
     names = {tool.name for tool in tools}
     assert names == {
@@ -42,6 +42,7 @@ def test_four_tools_registered():
         "wop_api_detail",
         "wop_link_detail",
         "wop_gen_key_pair",
+        "wop_call_api",
     }
     assert all(tool.description for tool in tools)
 
@@ -194,3 +195,59 @@ def test_cli_version_prints_version(capsys, monkeypatch):
         wop_main.main()
     assert exc.value.code == 0
     assert f"wop-mcp {wop_main.__version__}" in capsys.readouterr().out
+
+
+def test_call_api_requires_token(monkeypatch):
+    monkeypatch.delenv("WOP_TOKEN", raising=False)
+    assert "WOP_TOKEN" in wop_main.wop_call_api("/logistics/order/create")
+
+
+def test_call_api_write_requires_idempotency_key(monkeypatch):
+    monkeypatch.setenv("WOP_TOKEN", "sk-wop-testtoken")
+    assert "idempotency_key" in wop_main.wop_call_api("/logistics/order/create")
+
+
+def test_call_api_uses_env_gateway_and_bearer_token(monkeypatch):
+    monkeypatch.setenv("WOP_TOKEN", "sk-wop-testtoken")
+    monkeypatch.setenv("WOP_GATEWAY_URL", "https://gw.example.com/")
+    captured = {}
+
+    def fake_call(method, url, body="", headers=None, timeout=None):
+        captured.update(method=method, url=url, body=body, headers=headers)
+        return '{"ok":true}'
+
+    monkeypatch.setattr(wop_main.http_utils, "call_api", fake_call)
+    result = wop_main.wop_call_api(
+        "logistics/order/create", body='{"orderNo":"A1"}', idempotency_key="order-1"
+    )
+    assert result == '{"ok":true}'
+    assert captured["method"] == "POST"
+    assert captured["url"] == "https://gw.example.com/logistics/order/create"
+    assert captured["headers"] == {
+        "Authorization": "Bearer sk-wop-testtoken",
+        "Idempotency-Key": "order-1",
+    }
+
+
+def test_call_api_get_needs_no_idempotency_key(monkeypatch):
+    monkeypatch.setenv("WOP_TOKEN", "sk-wop-testtoken")
+    captured = {}
+
+    def fake_call(method, url, body="", headers=None, timeout=None):
+        captured.update(method=method, headers=headers)
+        return "ok"
+
+    monkeypatch.setattr(wop_main.http_utils, "call_api", fake_call)
+    wop_main.wop_call_api("/logistics/order/query", method="get")
+    assert captured["method"] == "GET"
+    assert "Idempotency-Key" not in captured["headers"]
+
+
+def test_call_api_error_returns_string(monkeypatch):
+    monkeypatch.setenv("WOP_TOKEN", "sk-wop-testtoken")
+
+    def fake_call(*args, **kwargs):
+        raise http_utils.ApiCallError("HTTP 403 url=x 响应=OP_GW_1033")
+
+    monkeypatch.setattr(wop_main.http_utils, "call_api", fake_call)
+    assert "OP_GW_1033" in wop_main.wop_call_api("/logistics/order/create", idempotency_key="k")

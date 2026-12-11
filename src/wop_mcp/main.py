@@ -140,6 +140,52 @@ def wop_gen_key_pair(algorithm: str = "RSA2048") -> Dict[str, Any]:
     return gen_key_pair(algorithm)
 
 
+WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+@mcp.tool()
+def wop_call_api(
+    path: str,
+    method: str = "POST",
+    body: str = "{}",
+    idempotency_key: str = "",
+) -> str:
+    """调用 WOP 已发布的 API（经网关，Bearer Token 鉴权）。
+
+    网关地址与 Token 来自环境变量：WOP_GATEWAY_URL（默认生产网关）、
+    WOP_TOKEN（sk-wop- 开头的访问 Token）。Token 需已授权目标 API，
+    越界返回 OP_GW_1033。
+
+    Args:
+        path: str - API 全路径，如 /logistics/order/create
+        method: str - HTTP 方法，默认 POST
+        body: str - JSON 请求体文本，默认 {}
+        idempotency_key: str - 写操作必填（1–128 位，A-Z a-z 0-9 . _ : -）
+
+    Returns:
+        str: 接口响应正文；未配置 Token 或参数不合法时返回说明文本
+    """
+    token = config.access_token()
+    if not token:
+        return "未配置 WOP_TOKEN：请在 MCP 配置的 env 中填入访问 Token（sk-wop- 开头）。"
+    api_path = "/" + (path or "").lstrip("/")
+    verb = (method or "POST").upper()
+    if verb in WRITE_METHODS and not idempotency_key:
+        return (
+            "写操作需要 idempotency_key（1–128 位，仅 A-Z a-z 0-9 . _ : -），"
+            "网关用它做幂等去重。"
+        )
+    headers = {"Authorization": f"Bearer {token}"}
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
+    try:
+        return http_utils.call_api(
+            verb, config.gateway_url() + api_path, body=body, headers=headers
+        )
+    except http_utils.ApiCallError as exc:
+        return str(exc)
+
+
 def main() -> None:
     """Server 入口：stdio transport；--help/--version 由 argparse 处理。"""
     parser = argparse.ArgumentParser(

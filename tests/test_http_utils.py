@@ -89,3 +89,62 @@ def test_invalid_env_timeout_falls_back(monkeypatch):
     monkeypatch.setattr(http_utils.urllib.request, "urlopen", fake_urlopen)
     http_utils.download_content("https://example.com/d.md")
     assert captured["timeout"] == http_utils.config.DEFAULT_HTTP_TIMEOUT_SECONDS
+
+
+def test_call_api_posts_json_with_headers(monkeypatch):
+    captured = {}
+
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["method"] = request.get_method()
+        captured["data"] = request.data
+        captured["auth"] = request.get_header("Authorization")
+        captured["key"] = request.get_header("Idempotency-key")
+        return _FakeResponse(b'{"ok":true}')
+
+    monkeypatch.setattr(http_utils.urllib.request, "urlopen", fake_urlopen)
+    text = http_utils.call_api(
+        "post",
+        "https://gw.example.com/a",
+        body='{"a":1}',
+        headers={"Authorization": "Bearer t", "Idempotency-Key": "k1"},
+    )
+    assert text == '{"ok":true}'
+    assert captured["method"] == "POST"
+    assert captured["data"] == b'{"a":1}'
+    assert captured["auth"] == "Bearer t"
+    assert captured["key"] == "k1"
+
+
+def test_call_api_get_sends_no_body(monkeypatch):
+    captured = {}
+
+    def fake_urlopen(request, timeout):
+        captured["data"] = request.data
+        return _FakeResponse(b"ok")
+
+    monkeypatch.setattr(http_utils.urllib.request, "urlopen", fake_urlopen)
+    http_utils.call_api("GET", "https://gw.example.com/a", body='{"ignored":1}')
+    assert captured["data"] is None
+
+
+def test_call_api_http_error_includes_status_and_body(monkeypatch):
+    def fake_urlopen(request, timeout):
+        raise urllib.error.HTTPError(
+            "https://gw.example.com/a", 403, "Forbidden", {}, _FakeResponse(b"OP_GW_1033")
+        )
+
+    monkeypatch.setattr(http_utils.urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(http_utils.ApiCallError) as exc:
+        http_utils.call_api("POST", "https://gw.example.com/a", body="{}")
+    assert "HTTP 403" in str(exc.value)
+    assert "OP_GW_1033" in str(exc.value)
+
+
+def test_call_api_network_error_wrapped(monkeypatch):
+    def fake_urlopen(request, timeout):
+        raise urllib.error.URLError("boom")
+
+    monkeypatch.setattr(http_utils.urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(http_utils.ApiCallError):
+        http_utils.call_api("POST", "https://gw.example.com/a", body="{}")
