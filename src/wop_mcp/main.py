@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
-"""wop-mcp Server 入口：4 个 MCP 工具（stdio transport）。
+"""wop-mcp Server 入口：5 个 MCP 工具（stdio transport）。
 
 - wop_overview()                接入指南前言 + 实时 llms.txt 索引
 - wop_api_detail(api)           API 路径 / 中文名 / 完整 .md URL → 接口详情
 - wop_link_detail(url)          文档中心任意子页 / 外链内容
 - wop_gen_key_pair(algorithm)   RSA2048 / SM2 密钥对（私钥只落盘不回显）
+- wop_call_api(path, ...)       经网关调用已发布 API（Bearer Token）
 """
 from __future__ import annotations
 
 import argparse
+import re
 from typing import Any, Dict
 
 from mcp.server import MCPServer
@@ -138,6 +140,60 @@ def wop_gen_key_pair(algorithm: str = "RSA2048") -> Dict[str, Any]:
         Dict 包含 algorithm / publicKey / privateKeyFile(路径) / message
     """
     return gen_key_pair(algorithm)
+
+
+WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+ALLOWED_METHODS = WRITE_METHODS | {"GET"}
+# 网关幂等键契约：1–128 位，仅 A-Z a-z 0-9 . _ : -
+IDEMPOTENCY_KEY_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+
+
+@mcp.tool()
+def wop_call_api(
+    path: str,
+    method: str = "POST",
+    body: str = "{}",
+    idempotency_key: str = "",
+) -> str:
+    """调用 WOP 已发布的 API（经网关，Bearer Token 鉴权）。
+
+    网关地址与 Token 来自环境变量：WOP_GATEWAY_URL（默认生产网关）、
+    WOP_TOKEN（sk-wop- 开头的访问 Token）。Token 需已授权目标 API，
+    越界返回 OP_GW_1033。
+
+    Args:
+        path: str - API 全路径，如 /logistics/order/create
+        method: str - GET/POST/PUT/PATCH/DELETE，默认 POST
+        body: str - JSON 请求体文本，默认 {}
+        idempotency_key: str - 写操作必填（1–128 位，A-Z a-z 0-9 . _ : -）
+
+    Returns:
+        str: 接口响应正文；未配置 Token 或参数不合法时返回说明文本
+    """
+    token = config.access_token()
+    if not token:
+        return "未配置 WOP_TOKEN：请在 MCP 配置的 env 中填入访问 Token（sk-wop- 开头）。"
+    api_path = "/" + (path or "").lstrip("/")
+    verb = (method or "POST").upper()
+    if verb not in ALLOWED_METHODS:
+        return f"不支持的 method：{verb}（仅 GET/POST/PUT/PATCH/DELETE）。"
+    if idempotency_key and not IDEMPOTENCY_KEY_PATTERN.fullmatch(idempotency_key):
+        return "idempotency_key 须为 1–128 位，仅 A-Z a-z 0-9 . _ : -。"
+    if verb in WRITE_METHODS and not idempotency_key:
+        return (
+            "写操作需要 idempotency_key（1–128 位，仅 A-Z a-z 0-9 . _ : -），"
+            "网关用它做幂等去重。"
+        )
+    gateway = config.gateway_url()
+    if not gateway.startswith("https://"):
+        return f"网关地址须为 https：当前 WOP_GATEWAY_URL={gateway}，拒绝明文发送 Token。"
+    headers = {"Authorization": f"Bearer {token}"}
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
+    try:
+        return http_utils.call_api(verb, gateway + api_path, body=body, headers=headers)
+    except http_utils.ApiCallError as exc:
+        return str(exc)
 
 
 def main() -> None:
