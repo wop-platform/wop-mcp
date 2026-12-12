@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""main（MCP 工具层）单元测试：工具注册、四工具行为分支。全部 monkeypatch，零真网。"""
+"""main（MCP 工具层）单元测试：工具注册、五工具行为分支。全部 monkeypatch，零真网。"""
 import asyncio
 import json
 
@@ -199,12 +199,45 @@ def test_cli_version_prints_version(capsys, monkeypatch):
 
 def test_call_api_requires_token(monkeypatch):
     monkeypatch.delenv("WOP_TOKEN", raising=False)
+    _forbid_call(monkeypatch)
     assert "WOP_TOKEN" in wop_main.wop_call_api("/logistics/order/create")
+
+
+def _forbid_call(monkeypatch):
+    def fake_call(*args, **kwargs):
+        raise AssertionError("守卫分支不得发起网关调用")
+
+    monkeypatch.setattr(wop_main.http_utils, "call_api", fake_call)
 
 
 def test_call_api_write_requires_idempotency_key(monkeypatch):
     monkeypatch.setenv("WOP_TOKEN", "sk-wop-testtoken")
+    _forbid_call(monkeypatch)
     assert "idempotency_key" in wop_main.wop_call_api("/logistics/order/create")
+
+
+def test_call_api_rejects_illegal_idempotency_key(monkeypatch):
+    monkeypatch.setenv("WOP_TOKEN", "sk-wop-testtoken")
+    _forbid_call(monkeypatch)
+    for key in ("has space", "bad/slash", "x" * 129):
+        assert "idempotency_key" in wop_main.wop_call_api(
+            "/logistics/order/create", idempotency_key=key
+        )
+
+
+def test_call_api_rejects_non_whitelisted_method(monkeypatch):
+    monkeypatch.setenv("WOP_TOKEN", "sk-wop-testtoken")
+    _forbid_call(monkeypatch)
+    assert "TRACE" in wop_main.wop_call_api("/logistics/order/create", method="TRACE")
+
+
+def test_call_api_refuses_plain_http_gateway(monkeypatch):
+    monkeypatch.setenv("WOP_TOKEN", "sk-wop-testtoken")
+    monkeypatch.setenv("WOP_GATEWAY_URL", "http://gw.example.com")
+    _forbid_call(monkeypatch)
+    assert "https" in wop_main.wop_call_api(
+        "/logistics/order/create", idempotency_key="k1"
+    )
 
 
 def test_call_api_uses_env_gateway_and_bearer_token(monkeypatch):
@@ -238,7 +271,8 @@ def test_call_api_get_needs_no_idempotency_key(monkeypatch):
         return "ok"
 
     monkeypatch.setattr(wop_main.http_utils, "call_api", fake_call)
-    wop_main.wop_call_api("/logistics/order/query", method="get")
+    result = wop_main.wop_call_api("/logistics/order/query", method="get")
+    assert result == "ok"
     assert captured["method"] == "GET"
     assert "Idempotency-Key" not in captured["headers"]
 

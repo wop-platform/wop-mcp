@@ -11,14 +11,31 @@ class _FakeResponse:
     def __init__(self, payload: bytes):
         self._payload = payload
 
-    def read(self) -> bytes:
-        return self._payload
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            payload, self._payload = self._payload, b""
+            return payload
+        payload, self._payload = self._payload[:size], self._payload[size:]
+        return payload
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc_info):
         return False
+
+    def close(self):
+        pass
+
+
+class _FakeOpener:
+    """替身 opener：call_api 走 _OPENER.open(...)，不能 patch urlopen。"""
+
+    def __init__(self, fn):
+        self._fn = fn
+
+    def open(self, request, timeout=None):
+        return self._fn(request, timeout)
 
 
 def test_download_success_sends_ua_and_returns_text(monkeypatch):
@@ -102,7 +119,7 @@ def test_call_api_posts_json_with_headers(monkeypatch):
         captured["key"] = request.get_header("Idempotency-key")
         return _FakeResponse(b'{"ok":true}')
 
-    monkeypatch.setattr(http_utils.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(http_utils, "_OPENER", _FakeOpener(fake_urlopen))
     text = http_utils.call_api(
         "post",
         "https://gw.example.com/a",
@@ -110,6 +127,7 @@ def test_call_api_posts_json_with_headers(monkeypatch):
         headers={"Authorization": "Bearer t", "Idempotency-Key": "k1"},
     )
     assert text == '{"ok":true}'
+    assert captured["url"] == "https://gw.example.com/a"
     assert captured["method"] == "POST"
     assert captured["data"] == b'{"a":1}'
     assert captured["auth"] == "Bearer t"
@@ -123,7 +141,7 @@ def test_call_api_get_sends_no_body(monkeypatch):
         captured["data"] = request.data
         return _FakeResponse(b"ok")
 
-    monkeypatch.setattr(http_utils.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(http_utils, "_OPENER", _FakeOpener(fake_urlopen))
     http_utils.call_api("GET", "https://gw.example.com/a", body='{"ignored":1}')
     assert captured["data"] is None
 
@@ -134,7 +152,7 @@ def test_call_api_http_error_includes_status_and_body(monkeypatch):
             "https://gw.example.com/a", 403, "Forbidden", {}, _FakeResponse(b"OP_GW_1033")
         )
 
-    monkeypatch.setattr(http_utils.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(http_utils, "_OPENER", _FakeOpener(fake_urlopen))
     with pytest.raises(http_utils.ApiCallError) as exc:
         http_utils.call_api("POST", "https://gw.example.com/a", body="{}")
     assert "HTTP 403" in str(exc.value)
@@ -145,6 +163,36 @@ def test_call_api_network_error_wrapped(monkeypatch):
     def fake_urlopen(request, timeout):
         raise urllib.error.URLError("boom")
 
-    monkeypatch.setattr(http_utils.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(http_utils, "_OPENER", _FakeOpener(fake_urlopen))
     with pytest.raises(http_utils.ApiCallError):
         http_utils.call_api("POST", "https://gw.example.com/a", body="{}")
+
+
+def test_call_api_refuses_redirects():
+    # 3xx 不跟随：跨源会转发 Authorization，且 301/302 会把 POST 降级成 GET
+    assert http_utils._NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://evil") is None
+
+
+def test_call_api_rejects_oversized_response(monkeypatch):
+    big = b"x" * (http_utils.MAX_RESPONSE_BYTES + 1)
+    monkeypatch.setattr(http_utils, "_OPENER", _FakeOpener(lambda request, timeout: _FakeResponse(big)))
+    with pytest.raises(http_utils.ApiCallError, match="上限"):
+        http_utils.call_api("POST", "https://gw.example.com/a", body="{}")
+
+
+def test_call_api_enforces_total_deadline(monkeypatch):
+    ticks = iter([0.0, 0.0, 99.0])
+    monkeypatch.setattr(http_utils.time, "monotonic", lambda: next(ticks, 99.0))
+    payload = b"x" * (http_utils._READ_CHUNK * 2)
+    monkeypatch.setattr(http_utils, "_OPENER", _FakeOpener(lambda request, timeout: _FakeResponse(payload)))
+    with pytest.raises(http_utils.ApiCallError, match="超时"):
+        http_utils.call_api("POST", "https://gw.example.com/a", body="{}", timeout=1.0)
+
+
+def test_call_api_invalid_url_wrapped(monkeypatch):
+    def fake_urlopen(request, timeout):
+        raise ValueError("unknown url type")
+
+    monkeypatch.setattr(http_utils, "_OPENER", _FakeOpener(fake_urlopen))
+    with pytest.raises(http_utils.ApiCallError):
+        http_utils.call_api("GET", "https://gw.example.com/a")

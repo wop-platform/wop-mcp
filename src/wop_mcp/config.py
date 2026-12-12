@@ -3,7 +3,7 @@
 
 环境变量清单：
 - WOP_DOC_BASE_URL       文档中心基址（默认 assets.wanlianyida.com …/doc-center）
-- WOP_GATEWAY_URL        网关基址（默认 https://openapi.wanlianyida.com）
+- WOP_GATEWAY_URL        网关基址（默认 https://openapi.wanlianyida.com；须 https）
 - WOP_TOKEN              访问 Token（sk-wop- 开头，仅调用网关 API 时需要）
 - WOP_KEYS_DIR           密钥对私钥落盘目录（默认 ./keys）
 - WOP_INDEX_CACHE_TTL    llms.txt 索引进程内缓存秒数（默认 300；<=0 表示不缓存）

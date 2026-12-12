@@ -2,12 +2,26 @@
 """HTTP 下载工具：stdlib urllib 实现，零额外依赖；失败重试一次后抛 DownloadError。"""
 from __future__ import annotations
 
+import http.client
+import time
 import urllib.error
 import urllib.request
 
 from . import __version__, config
 
 RETRIES = 1
+MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+_READ_CHUNK = 8192
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """3xx 一律当错误：重定向会跨源转发 Authorization，且 301/302 把 POST 降级 GET。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 class DownloadError(RuntimeError):
@@ -73,12 +87,35 @@ def call_api(
     request_headers = {"User-Agent": f"wop-mcp/{__version__}", "Content-Type": "application/json"}
     request_headers.update(headers or {})
     data = None if method.upper() == "GET" else body.encode("utf-8")
-    request = urllib.request.Request(url, data=data, headers=request_headers, method=method.upper())
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.read().decode("utf-8", errors="replace")
+        request = urllib.request.Request(
+            url, data=data, headers=request_headers, method=method.upper()
+        )
+        with _OPENER.open(request, timeout=timeout) as response:
+            return _read_body(response, url, timeout)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
+        detail = exc.read(65536).decode("utf-8", errors="replace")
         raise ApiCallError(f"HTTP {exc.code} url={url} 响应={detail}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.HTTPException) as exc:
         raise ApiCallError(f"HTTP 请求失败 url={url} 原因={exc}") from exc
+
+
+def _read_body(response, url: str, timeout: float) -> str:
+    """分块读取，限总时长与总字节：socket 超时只管单次操作，慢滴流能无限拖。
+
+    shortcut: 单次阻塞读仍只受 socket 超时约束（无跨平台可移植的取消手段）。
+    """
+    deadline = time.monotonic() + timeout
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = response.read(_READ_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_RESPONSE_BYTES:
+            raise ApiCallError(f"响应超过 {MAX_RESPONSE_BYTES} 字节上限 url={url}")
+        chunks.append(chunk)
+        if time.monotonic() > deadline:
+            raise ApiCallError(f"HTTP 请求超时 url={url} 原因=响应超过 {timeout}s 总时限")
+    return b"".join(chunks).decode("utf-8", errors="replace")
