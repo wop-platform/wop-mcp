@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""HTTP 下载工具：stdlib urllib 实现，零额外依赖；失败重试一次后抛 DownloadError。"""
+"""HTTP 工具：stdlib urllib 实现，零额外依赖。
+
+- download_content：文档下载，失败重试一次后抛 DownloadError。
+- call_api：网关 API 调用，单次不重试（写操作靠 Idempotency-Key 去重），抛 ApiCallError。
+"""
 from __future__ import annotations
 
 import http.client
