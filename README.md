@@ -25,7 +25,7 @@
 | `wop_api_detail(api)` | API 详情；入参支持 API 路径（如 `/staffing/open/v1/invoice/apply`，可带 POST 前缀、支持省略业务域前缀的后缀匹配）、接口中文名（如 `转账提交`）、完整 `.md` URL |
 | `wop_link_detail(url)` | 文档中心任意子页 / 外链内容（相对路径自动拼接基址，如 `llms-full.txt`） |
 | `wop_gen_key_pair(algorithm)` | `RSA2048`（别名 `RSA`）或 `SM2`；返回 `publicKey`（契约编码）+ `privateKeyFile`（0600 路径） |
-| `wop_call_api(path, method, body, idempotency_key)` | 经网关调用 WOP 已发布 API（Bearer 鉴权）；写方法必填 `idempotency_key` |
+| `wop_call_api(path, method, body, idempotency_key)` | 经网关调用 WOP 已发布 API（Bearer 鉴权）；`method` 只决定是否携带幂等键，写操作缺省自动生成 `Idempotency-Key` |
 
 ## 快速开始
 
@@ -58,7 +58,7 @@ uv run wop-mcp
       "autoApprove": ["wop_overview", "wop_api_detail", "wop_link_detail"],
       "env": {
         "WOP_GATEWAY_URL": "https://openapi.wanlianyida.com",
-        "WOP_TOKEN": "sk-wop-xxxxxxxx",
+        "WOP_TOKEN": "sk-wop-<43 位 base62，门户 Token 详情页仅显示一次>",
         "WOP_DOC_BASE_URL": "https://assets.wanlianyida.com/gtsp/platformResource/wop/doc-center",
         "WOP_KEYS_DIR": "./keys",
         "WOP_INDEX_CACHE_TTL": "300",
@@ -105,7 +105,7 @@ Windows：`%APPDATA%\Claude\claude_desktop_config.json`
 | `WOP_INDEX_CACHE_TTL` | `300` | `llms.txt` 索引进程内缓存秒数（`0` 关闭） |
 | `WOP_HTTP_TIMEOUT` | `15` | HTTP 超时秒数 |
 | `WOP_GATEWAY_URL` | `https://openapi.wanlianyida.com` | `wop_call_api` 使用的网关基址 |
-| `WOP_TOKEN` | 空 | `wop_call_api` 使用的访问 Token（`sk-wop-` 开头，未配置时工具直接提示） |
+| `WOP_TOKEN` | 空 | `wop_call_api` 使用的访问 Token（`sk-wop-` + 43 位 base62；带 `Bearer ` 前缀会自动剥离；不合法时工具直接提示） |
 
 ## 安全纪律
 
