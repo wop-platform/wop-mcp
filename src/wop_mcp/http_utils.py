@@ -21,13 +21,14 @@ MAX_ERROR_EXCERPT_CHARS = 512
 _READ_CHUNK = 8192
 # 错误响应体不可信：回显进对话前先脱敏凭据形态（Authorization/Bearer/token 等）
 _CREDENTIAL_RE = re.compile(
-    r"(?i)"
-    r"(?:\bauthorization\b[\"']?\s*[:=]\s*(?:[\"']?(?:bearer|basic)\s+)?"
-    r"|\bbearer\s+"
-    r"|\b(?:access[_-]?|refresh[_-]?)?token\b[\"']?\s*[:=]\s*"
-    r"|\b(?:password|secret|api[_-]?key)\b[\"']?\s*[:=]\s*"
-    r"|\b(?:set-cookie|cookie)\b[\"']?\s*[:=]\s*(?:[^\s,;&\"']+=\s*)?)"
-    r"[\"']?[^\s,;&\"']+"
+    r"(?i)(?:"
+    r"\bauthorization\b[\"']?[ \t]*[:=][ \t]*"
+    r"(?:\"(?:[^\"\\\r\n]|\\.)*|'(?:[^'\\\r\n]|\\.)*|[^\s,;&\"']+(?:[ \t]+[^\s,;&\"']+)*)"
+    r"|\bbearer\s+[\"']?[^\s,;&\"']+"
+    r"|\b(?:access[_-]?|refresh[_-]?)?token\b[\"']?\s*[:=]\s*[\"']?[^\s,;&\"']+"
+    r"|\b(?:password|secret|api[_-]?key)\b[\"']?\s*[:=]\s*[\"']?[^\s,;&\"']+"
+    r"|\b(?:set-cookie|cookie)\b[\"']?\s*[:=]\s*(?:[^\s,;&\"']+=\s*)?[\"']?[^\s,;&\"']+"
+    r")"
 )
 
 def _error_excerpt(raw: bytes) -> str:

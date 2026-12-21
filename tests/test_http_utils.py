@@ -195,6 +195,10 @@ def test_call_api_http_error_redacts_credentials_and_escapes(monkeypatch):
         ('{"access_token":"DUMMY_G_TOK"}', "DUMMY_G_TOK"),
         ('{"refresh_token":"DUMMY_H_TOK"}', "DUMMY_H_TOK"),
         ("https://gw/x?token=DUMMY_I_TOK", "DUMMY_I_TOK"),
+        ("Authorization: Digest QZ7J", "QZ7J"),
+        ("Authorization: Token QZ8K", "QZ8K"),
+        ('{"Authorization":"Bearer \\"QZ9L\\""}', "QZ9L"),
+        ('authorization="Bearer QZ0M"', "QZ0M"),
     ],
 )
 def test_error_excerpt_redacts_credentials(raw, secret):
