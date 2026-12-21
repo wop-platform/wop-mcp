@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import http.client
+import re
 import time
 import urllib.error
 import urllib.request
@@ -15,7 +16,24 @@ from . import __version__, config
 
 RETRIES = 1
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+MAX_ERROR_BODY_BYTES = 64 * 1024
+MAX_ERROR_EXCERPT_CHARS = 512
 _READ_CHUNK = 8192
+# 错误响应体不可信：回显进对话前先脱敏凭据形态（Authorization/Bearer/token 等）
+_CREDENTIAL_RE = re.compile(
+    r"(?i)"
+    r"(?:\bauthorization\b[\"']?\s*[:=]\s*(?:bearer\s+)?"
+    r"|\bbearer\s+"
+    r"|\b(?:access[_-]?|refresh[_-]?)?token\b[\"']?\s*[:=]\s*"
+    r"|\b(?:password|secret|api[_-]?key)\b[\"']?\s*[:=]\s*)"
+    r"[\"']?[^\s,;&\"']+"
+)
+
+def _error_excerpt(raw: bytes) -> str:
+    """网关错误体回显收窄：先脱敏凭据、再限长、最后转义非可打印字符（含换行/双向控制符）。"""
+    text = _CREDENTIAL_RE.sub("[REDACTED]", raw.decode("utf-8", errors="replace"))
+    text = text[:MAX_ERROR_EXCERPT_CHARS]
+    return "".join(c if c.isprintable() else f"\\u{ord(c):04x}" for c in text)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -98,7 +116,7 @@ def call_api(
         with _OPENER.open(request, timeout=timeout) as response:
             return _read_body(response, url, timeout)
     except urllib.error.HTTPError as exc:
-        detail = exc.read(65536).decode("utf-8", errors="replace")
+        detail = _error_excerpt(exc.read(MAX_ERROR_BODY_BYTES))
         raise ApiCallError(f"HTTP {exc.code} url={url} 响应={detail}") from exc
     except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         raise ApiCallError(f"HTTP 请求失败 url={url} 原因={exc}") from exc

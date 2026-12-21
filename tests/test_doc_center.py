@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
 """doc_center 单元测试：索引解析、查询归一化、三级匹配、缓存、overview 装配。"""
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
 from wop_mcp import config, doc_center, http_utils
@@ -150,6 +153,36 @@ def test_fetch_index_force_bypasses_cache(monkeypatch):
     doc_center.fetch_index()
     doc_center.fetch_index(force=True)
     assert len(calls) == 2
+
+
+def test_fetch_index_concurrent_callers_download_once(monkeypatch):
+    doc_center.reset_cache()
+    calls = []
+    lock = threading.Lock()
+    barrier = threading.Barrier(2)
+    entered = threading.Event()
+
+    def fake_download(url, timeout=None):
+        with lock:
+            calls.append(url)
+            n = len(calls)
+        if n == 1:
+            entered.wait(0.5)
+        else:
+            entered.set()
+        return SAMPLE_INDEX
+
+    monkeypatch.setattr(doc_center.http_utils, "download_content", fake_download)
+    monkeypatch.setenv("WOP_DOC_BASE_URL", BASE)
+
+    def call(_):
+        barrier.wait(timeout=5)
+        return doc_center.fetch_index()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(call, range(2)))
+    assert len(calls) == 1
+    assert results[0][1] == results[1][1] == SAMPLE_INDEX
 
 
 def test_fetch_index_propagates_download_error(monkeypatch):

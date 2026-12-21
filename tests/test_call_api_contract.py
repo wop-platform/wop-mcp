@@ -253,15 +253,16 @@ def test_call_api_302_not_followed_and_reported(monkeypatch):
     assert "302" in str(exc.value)
 
 
-def test_call_api_truncates_error_body_to_64k(monkeypatch):
+def test_call_api_truncates_error_body_to_excerpt_limit(monkeypatch):
     def fake_open(request, timeout=None):
         raise urllib.error.HTTPError(request.full_url, 500, "Err", {}, io.BytesIO(b"x" * 70000))
 
     _fake_opener(monkeypatch, fake_open)
     with pytest.raises(http_utils.ApiCallError) as exc:
         http_utils.call_api("POST", "https://gw.example.com/x", body="{}")
-    assert "x" * 65536 in str(exc.value)
-    assert "x" * 65537 not in str(exc.value)
+    limit = http_utils.MAX_ERROR_EXCERPT_CHARS
+    assert "x" * limit in str(exc.value)
+    assert "x" * (limit + 1) not in str(exc.value)
 
 
 def test_call_api_http_exception_wrapped(monkeypatch):

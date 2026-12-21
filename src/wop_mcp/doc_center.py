@@ -13,6 +13,7 @@ WOP 文档中心为纯静态平面结构（实测 2026-09）：
 from __future__ import annotations
 
 import re
+import threading
 import time
 from dataclasses import dataclass
 from urllib.parse import urljoin
@@ -182,27 +183,30 @@ def overview_markdown(index_text: str) -> str:
 # 索引拉取（进程内 TTL 缓存，降低多工具重复拉取代价）
 # ---------------------------------------------------------------------------
 _cache: tuple[float, list[DocEntry], str] | None = None
-
+_cache_lock = threading.Lock()
 
 def fetch_index(force: bool = False) -> tuple[list[DocEntry], str]:
     """拉取（或取缓存）llms.txt 索引：返回 (条目列表, 原始文本)。
+
+    检查缓存与回填在同一把锁内完成，并发调用只触发一次下载。
 
     Raises:
         http_utils.DownloadError: 拉取失败。
     """
     global _cache
-    now = time.monotonic()
-    if not force and _cache is not None and _cache[0] > now:
-        return _cache[1], _cache[2]
-    base = config.doc_base_url()
-    text = http_utils.download_content(urljoin(base + "/", "llms.txt"))
-    entries = parse_llms_index(text, base)
-    ttl = config.index_cache_ttl_seconds()
-    _cache = ((now + ttl) if ttl > 0 else now - 1, entries, text)
-    return entries, text
-
+    with _cache_lock:
+        now = time.monotonic()
+        if not force and _cache is not None and _cache[0] > now:
+            return _cache[1], _cache[2]
+        base = config.doc_base_url()
+        text = http_utils.download_content(urljoin(base + "/", "llms.txt"))
+        entries = parse_llms_index(text, base)
+        ttl = config.index_cache_ttl_seconds()
+        _cache = ((now + ttl) if ttl > 0 else now - 1, entries, text)
+        return entries, text
 
 def reset_cache() -> None:
     """清空索引缓存（测试用）。"""
     global _cache
-    _cache = None
+    with _cache_lock:
+        _cache = None
