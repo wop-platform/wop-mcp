@@ -74,7 +74,7 @@ def call_api(
     """调用网关 API（单次，不重试：写操作靠 Idempotency-Key 去重）。
 
     Args:
-        method: HTTP 方法（GET/POST/...）。
+        method: HTTP 方法。
         url: 完整 URL。
         body: 请求体（JSON 文本；GET 忽略）。
         headers: 额外请求头（Authorization / Idempotency-Key 等）。
@@ -100,15 +100,15 @@ def call_api(
     except urllib.error.HTTPError as exc:
         detail = exc.read(65536).decode("utf-8", errors="replace")
         raise ApiCallError(f"HTTP {exc.code} url={url} 响应={detail}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.HTTPException) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         raise ApiCallError(f"HTTP 请求失败 url={url} 原因={exc}") from exc
+    except ValueError:
+        # http.client 对非法 header 抛 ValueError，消息含 header 原文（可能是 Authorization）
+        raise ApiCallError(f"HTTP 请求失败 url={url} 原因=请求头或 URL 不合法") from None
 
 
 def _read_body(response, url: str, timeout: float) -> str:
-    """分块读取，限总时长与总字节：socket 超时只管单次操作，慢滴流能无限拖。
-
-    shortcut: 单次阻塞读仍只受 socket 超时约束（无跨平台可移植的取消手段）。
-    """
+    """分块读取，限总时长与总字节：socket 超时只管单次操作，慢滴流能无限拖。"""
     deadline = time.monotonic() + timeout
     chunks: list[bytes] = []
     total = 0

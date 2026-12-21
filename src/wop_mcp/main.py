@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import uuid
 from typing import Any, Dict
 
 from mcp.server import MCPServer
@@ -144,7 +145,7 @@ def wop_gen_key_pair(algorithm: str = "RSA2048") -> Dict[str, Any]:
 
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 ALLOWED_METHODS = WRITE_METHODS | {"GET"}
-# 网关幂等键契约：1–128 位，仅 A-Z a-z 0-9 . _ : -
+TOKEN_PATTERN = re.compile(r"sk-wop-[0-9A-Za-z]{43}")
 IDEMPOTENCY_KEY_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 
 
@@ -163,35 +164,34 @@ def wop_call_api(
 
     Args:
         path: str - API 全路径，如 /logistics/order/create
-        method: str - GET/POST/PUT/PATCH/DELETE，默认 POST
+        method: str - 接口语义方法（GET/POST/PUT/PATCH/DELETE，默认 POST）；
+            只决定是否携带 Idempotency-Key，发往网关的 HTTP 方法恒为 POST
         body: str - JSON 请求体文本，默认 {}
-        idempotency_key: str - 写操作必填（1–128 位，A-Z a-z 0-9 . _ : -）
+        idempotency_key: str - 写操作可不填，缺省自动生成；显式传入须为
+            1–128 位，仅 A-Z a-z 0-9 . _ : -
 
     Returns:
         str: 接口响应正文；未配置 Token 或参数不合法时返回说明文本
     """
     token = config.access_token()
-    if not token:
-        return "未配置 WOP_TOKEN：请在 MCP 配置的 env 中填入访问 Token（sk-wop- 开头）。"
+    if not TOKEN_PATTERN.fullmatch(token):
+        return "WOP_TOKEN 未配置或格式不合法：须为 sk-wop- 开头 + 43 位 base62（A-Z a-z 0-9）。"
     api_path = "/" + (path or "").lstrip("/")
     verb = (method or "POST").upper()
     if verb not in ALLOWED_METHODS:
         return f"不支持的 method：{verb}（仅 GET/POST/PUT/PATCH/DELETE）。"
     if idempotency_key and not IDEMPOTENCY_KEY_PATTERN.fullmatch(idempotency_key):
         return "idempotency_key 须为 1–128 位，仅 A-Z a-z 0-9 . _ : -。"
-    if verb in WRITE_METHODS and not idempotency_key:
-        return (
-            "写操作需要 idempotency_key（1–128 位，仅 A-Z a-z 0-9 . _ : -），"
-            "网关用它做幂等去重。"
-        )
     gateway = config.gateway_url()
     if not gateway.startswith("https://"):
         return f"网关地址须为 https：当前 WOP_GATEWAY_URL={gateway}，拒绝明文发送 Token。"
     headers = {"Authorization": f"Bearer {token}"}
-    if idempotency_key:
+    if verb in WRITE_METHODS:
+        headers["Idempotency-Key"] = idempotency_key or uuid.uuid4().hex
+    elif idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
     try:
-        return http_utils.call_api(verb, gateway + api_path, body=body, headers=headers)
+        return http_utils.call_api("POST", gateway + api_path, body=body, headers=headers)
     except http_utils.ApiCallError as exc:
         return str(exc)
 

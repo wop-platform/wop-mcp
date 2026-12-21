@@ -29,8 +29,6 @@ class _FakeResponse:
 
 
 class _FakeOpener:
-    """替身 opener：call_api 走 _OPENER.open(...)，不能 patch urlopen。"""
-
     def __init__(self, fn):
         self._fn = fn
 
@@ -138,11 +136,13 @@ def test_call_api_get_sends_no_body(monkeypatch):
     captured = {}
 
     def fake_urlopen(request, timeout):
+        captured["method"] = request.get_method()
         captured["data"] = request.data
         return _FakeResponse(b"ok")
 
     monkeypatch.setattr(http_utils, "_OPENER", _FakeOpener(fake_urlopen))
     http_utils.call_api("GET", "https://gw.example.com/a", body='{"ignored":1}')
+    assert captured["method"] == "GET"
     assert captured["data"] is None
 
 
@@ -169,7 +169,6 @@ def test_call_api_network_error_wrapped(monkeypatch):
 
 
 def test_call_api_refuses_redirects():
-    # 3xx 不跟随：跨源会转发 Authorization，且 301/302 会把 POST 降级成 GET
     assert http_utils._NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://evil") is None
 
 

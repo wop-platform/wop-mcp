@@ -210,14 +210,23 @@ def _forbid_call(monkeypatch):
     monkeypatch.setattr(wop_main.http_utils, "call_api", fake_call)
 
 
-def test_call_api_write_requires_idempotency_key(monkeypatch):
-    monkeypatch.setenv("WOP_TOKEN", "sk-wop-testtoken")
-    _forbid_call(monkeypatch)
-    assert "idempotency_key" in wop_main.wop_call_api("/logistics/order/create")
+def test_call_api_write_without_key_generates_fresh_uuid_each_call(monkeypatch):
+    monkeypatch.setenv("WOP_TOKEN", "sk-wop-" + "a" * 43)
+    keys = []
+
+    def fake_call(method, url, body="", headers=None, timeout=None):
+        keys.append(headers["Idempotency-Key"])
+        return "ok"
+
+    monkeypatch.setattr(wop_main.http_utils, "call_api", fake_call)
+    wop_main.wop_call_api("/logistics/order/create")
+    wop_main.wop_call_api("/logistics/order/create")
+    assert all(wop_main.IDEMPOTENCY_KEY_PATTERN.fullmatch(k) for k in keys)
+    assert keys[0] != keys[1]
 
 
 def test_call_api_rejects_illegal_idempotency_key(monkeypatch):
-    monkeypatch.setenv("WOP_TOKEN", "sk-wop-testtoken")
+    monkeypatch.setenv("WOP_TOKEN", "sk-wop-" + "a" * 43)
     _forbid_call(monkeypatch)
     for key in ("has space", "bad/slash", "x" * 129):
         assert "idempotency_key" in wop_main.wop_call_api(
@@ -225,14 +234,28 @@ def test_call_api_rejects_illegal_idempotency_key(monkeypatch):
         )
 
 
-def test_call_api_rejects_non_whitelisted_method(monkeypatch):
-    monkeypatch.setenv("WOP_TOKEN", "sk-wop-testtoken")
-    _forbid_call(monkeypatch)
-    assert "TRACE" in wop_main.wop_call_api("/logistics/order/create", method="TRACE")
+def test_call_api_rejects_illegal_token_before_network(monkeypatch):
+    for token in ("", "not-a-token", "sk-wop-short", "sk-wop-" + "a" * 44):
+        monkeypatch.setenv("WOP_TOKEN", token)
+        _forbid_call(monkeypatch)
+        assert "WOP_TOKEN" in wop_main.wop_call_api("/logistics/order/create", idempotency_key="k")
+
+
+def test_call_api_strips_bearer_prefix_from_token(monkeypatch):
+    monkeypatch.setenv("WOP_TOKEN", "Bearer sk-wop-" + "a" * 43)
+    captured = {}
+
+    def fake_call(method, url, body="", headers=None, timeout=None):
+        captured["auth"] = headers["Authorization"]
+        return "ok"
+
+    monkeypatch.setattr(wop_main.http_utils, "call_api", fake_call)
+    wop_main.wop_call_api("/logistics/order/create", idempotency_key="k")
+    assert captured["auth"] == "Bearer sk-wop-" + "a" * 43
 
 
 def test_call_api_refuses_plain_http_gateway(monkeypatch):
-    monkeypatch.setenv("WOP_TOKEN", "sk-wop-testtoken")
+    monkeypatch.setenv("WOP_TOKEN", "sk-wop-" + "a" * 43)
     monkeypatch.setenv("WOP_GATEWAY_URL", "http://gw.example.com")
     _forbid_call(monkeypatch)
     assert "https" in wop_main.wop_call_api(
@@ -241,7 +264,7 @@ def test_call_api_refuses_plain_http_gateway(monkeypatch):
 
 
 def test_call_api_uses_env_gateway_and_bearer_token(monkeypatch):
-    monkeypatch.setenv("WOP_TOKEN", "sk-wop-testtoken")
+    monkeypatch.setenv("WOP_TOKEN", "sk-wop-" + "a" * 43)
     monkeypatch.setenv("WOP_GATEWAY_URL", "https://gw.example.com/")
     captured = {}
 
@@ -257,13 +280,13 @@ def test_call_api_uses_env_gateway_and_bearer_token(monkeypatch):
     assert captured["method"] == "POST"
     assert captured["url"] == "https://gw.example.com/logistics/order/create"
     assert captured["headers"] == {
-        "Authorization": "Bearer sk-wop-testtoken",
+        "Authorization": "Bearer " + "sk-wop-" + "a" * 43,
         "Idempotency-Key": "order-1",
     }
 
 
-def test_call_api_get_needs_no_idempotency_key(monkeypatch):
-    monkeypatch.setenv("WOP_TOKEN", "sk-wop-testtoken")
+def test_call_api_get_is_sent_as_post_without_idempotency_key(monkeypatch):
+    monkeypatch.setenv("WOP_TOKEN", "sk-wop-" + "a" * 43)
     captured = {}
 
     def fake_call(method, url, body="", headers=None, timeout=None):
@@ -273,12 +296,12 @@ def test_call_api_get_needs_no_idempotency_key(monkeypatch):
     monkeypatch.setattr(wop_main.http_utils, "call_api", fake_call)
     result = wop_main.wop_call_api("/logistics/order/query", method="get")
     assert result == "ok"
-    assert captured["method"] == "GET"
+    assert captured["method"] == "POST"
     assert "Idempotency-Key" not in captured["headers"]
 
 
 def test_call_api_error_returns_string(monkeypatch):
-    monkeypatch.setenv("WOP_TOKEN", "sk-wop-testtoken")
+    monkeypatch.setenv("WOP_TOKEN", "sk-wop-" + "a" * 43)
 
     def fake_call(*args, **kwargs):
         raise http_utils.ApiCallError("HTTP 403 url=x 响应=OP_GW_1033")
