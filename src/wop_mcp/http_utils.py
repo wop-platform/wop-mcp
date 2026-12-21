@@ -22,10 +22,11 @@ _READ_CHUNK = 8192
 # 错误响应体不可信：回显进对话前先脱敏凭据形态（Authorization/Bearer/token 等）
 _CREDENTIAL_RE = re.compile(
     r"(?i)"
-    r"(?:\bauthorization\b[\"']?\s*[:=]\s*(?:bearer\s+)?"
+    r"(?:\bauthorization\b[\"']?\s*[:=]\s*(?:[\"']?(?:bearer|basic)\s+)?"
     r"|\bbearer\s+"
     r"|\b(?:access[_-]?|refresh[_-]?)?token\b[\"']?\s*[:=]\s*"
-    r"|\b(?:password|secret|api[_-]?key)\b[\"']?\s*[:=]\s*)"
+    r"|\b(?:password|secret|api[_-]?key)\b[\"']?\s*[:=]\s*"
+    r"|\b(?:set-cookie|cookie)\b[\"']?\s*[:=]\s*(?:[^\s,;&\"']+=\s*)?)"
     r"[\"']?[^\s,;&\"']+"
 )
 
