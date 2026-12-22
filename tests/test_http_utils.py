@@ -159,6 +159,74 @@ def test_call_api_http_error_includes_status_and_body(monkeypatch):
     assert "OP_GW_1033" in str(exc.value)
 
 
+def test_call_api_http_error_redacts_credentials_and_escapes(monkeypatch):
+    body = (
+        '{"code":"OP_GW_1033","note":"Authorization: auth-tok-1234\n'
+        'Bearer sk-test-bearer-5678","refresh_token":"rt_test_9012","detail":"line1\n\u202eline2"}'
+    ).encode("utf-8")
+
+    def fake_urlopen(request, timeout):
+        raise urllib.error.HTTPError(
+            "https://gw.example.com/a", 403, "Forbidden", {}, _FakeResponse(body)
+        )
+
+    monkeypatch.setattr(http_utils, "_OPENER", _FakeOpener(fake_urlopen))
+    with pytest.raises(http_utils.ApiCallError) as exc:
+        http_utils.call_api("POST", "https://gw.example.com/a", body="{}")
+    msg = str(exc.value)
+    assert "OP_GW_1033" in msg
+    assert "[REDACTED]" in msg
+    for secret in ("auth-tok-1234", "sk-test-bearer-5678", "rt_test_9012"):
+        assert secret not in msg
+    assert "\n" not in msg
+    assert "\u202e" not in msg
+
+
+@pytest.mark.parametrize(
+    "raw, secret",
+    [
+        ("Authorization: Bearer DUMMY_A_TOK", "DUMMY_A_TOK"),
+        ('{"Authorization":"Bearer DUMMY_B_TOK"}', "DUMMY_B_TOK"),
+        ('{"Authorization":"Basic DUMMY_C_TOK"}', "DUMMY_C_TOK"),
+        ("Authorization: Basic DUMMY_D_TOK", "DUMMY_D_TOK"),
+        ("Set-Cookie: session=DUMMY_E_TOK; Path=/", "DUMMY_E_TOK"),
+        ("Cookie: session=DUMMY_E2_TOK", "DUMMY_E2_TOK"),
+        ('{"password":"DUMMY_F_TOK"}', "DUMMY_F_TOK"),
+        ('{"access_token":"DUMMY_G_TOK"}', "DUMMY_G_TOK"),
+        ('{"refresh_token":"DUMMY_H_TOK"}', "DUMMY_H_TOK"),
+        ("https://gw/x?token=DUMMY_I_TOK", "DUMMY_I_TOK"),
+        ("Authorization: Digest QZ7J", "QZ7J"),
+        ("Authorization: Token QZ8K", "QZ8K"),
+        ('{"Authorization":"Bearer \\"QZ9L\\""}', "QZ9L"),
+        ('authorization="Bearer QZ0M"', "QZ0M"),
+    ],
+)
+def test_error_excerpt_redacts_credentials(raw, secret):
+    out = http_utils._error_excerpt(raw.encode("utf-8"))
+    assert secret not in out
+    assert "[REDACTED]" in out
+
+def test_error_excerpt_caps_at_512_chars():
+    out = http_utils._error_excerpt(("Z" * 600).encode("utf-8"))
+    assert out == "Z" * 512
+
+def test_call_api_http_error_body_truncated(monkeypatch):
+    body = b"E" * 70000
+
+    def fake_urlopen(request, timeout):
+        raise urllib.error.HTTPError(
+            "https://gw.example.com/a", 502, "Bad Gateway", {}, _FakeResponse(body)
+        )
+
+    monkeypatch.setattr(http_utils, "_OPENER", _FakeOpener(fake_urlopen))
+    with pytest.raises(http_utils.ApiCallError) as exc:
+        http_utils.call_api("POST", "https://gw.example.com/a", body="{}")
+    msg = str(exc.value)
+    assert "HTTP 502" in msg
+    assert len(msg) < 1000
+    assert "E" * (http_utils.MAX_ERROR_EXCERPT_CHARS + 1) not in msg
+
+
 def test_call_api_network_error_wrapped(monkeypatch):
     def fake_urlopen(request, timeout):
         raise urllib.error.URLError("boom")
