@@ -1,6 +1,6 @@
 # wop-mcp 工具层「做、存、推」一期设计稿
 
-> 状态：Draft（待 owner 拍板，见 §10 待决问题）· 基线：`main` = `60431aa`（0.2.0）· 范围：本稿只做设计，0 行代码
+> 状态：评审中（§10 全部问题 owner 已于 2026-12-30 裁决，本稿按裁决修订）· 基线：`main` = `60431aa`（0.2.0）· 范围：本稿只做设计，0 行代码
 > 关联：[ADR 0001](../adr/0001-call-api-over-gateway.md)（网关契约）、[ADR 0002](../adr/0002-tool-layer-do-store-push.md)（本稿的非显而易见决策）
 > owner 口径（2026-12-30 10:58）：把 wop-mcp 按「做、存、推」补回工具层——按任务意图封装动作，建 Record System，只在异常或状态翻转时推事件。
 
@@ -8,7 +8,7 @@
 
 | 问题 | 取舍 | 详见 |
 |---|---|---|
-| 既有 5 工具怎么办 | 签名与返回一字节不改；文档三件套与密钥工具保留；`wop_call_api` 降级为底层逃生口 | §1.1 |
+| 既有 5 工具怎么办 | 签名与返回一字节不改；文档三件套与密钥工具保留；`wop_call_api` 降级为底层逃生口，只留痕不拦截 | §1.1 |
 | 新增多少工具 | 5 个核心：`wop_resume`、`wop_disburse`、`wop_start_signing`、`wop_onboard_submerchant`、`wop_job`；另有可选 `wop_batch` | §3.2 |
 | 记录放哪 | `~/.wop-mcp/records/acct-<指纹>/`：用户级、0700/0600、按凭证分桶，不进业务仓 | §4.1 |
 | 怎么防重复写 | 写请求先落盘再发送；网关幂等键确定性派生，重试复用同键同 `batchNo` | §4.4、§6.4 |
@@ -18,7 +18,7 @@
 | 首批场景 | 灵工代发、灵工签约、子商户入驻；物流承运单放二期 | §3.3 |
 | 分几期落地 | 5 个必做 MR + 1 个可选 MR，每期非测试行数目标 ≤800 | §9 |
 
-一句话架构：意图工具 = 「任务意图入参 → 授权预检 → 审批拦截器 → 受控发送（先落盘）→ 托管状态机 → 就地提醒 + 事件携带」这条流水线上的薄适配层；既有 `wop_call_api` 不接入这条流水线。
+一句话架构：意图工具 = 「任务意图入参 → 授权预检 → 审批拦截器 → 受控发送（先落盘）→ 托管状态机 → 就地提醒 + 事件携带」这条流水线上的薄适配层；既有 `wop_call_api` 不走审批、托管与事件，只把脱敏流水写进 Record System（只留痕不拦截，§4.4）。
 
 ## 1. 现状盘点
 
@@ -36,7 +36,7 @@
 
 - 它返回的是网关响应正文本身，调用方直接 `json.loads`。改成 dict、结构化信封或在末尾追加事件文本，都会破坏所有既有调用方。
 - `tests/test_call_api_contract.py` 把它的行为钉死为网关契约的镜像（ADR 0001 的 Consequences 要求契约变化时同步本仓与该测试）。
-- 它不接入审批、留痕、托管与事件：不审批、不留痕、自动幂等键不落盘。文档与工具描述把它标成「逃生口无保障」，长尾接口在装上意图壳之前只能走它。任何「非改不可」的点见 §10 Q1、Q5。
+- 它只留痕不拦截：每次调用只写一条脱敏流水到本地 Record System，不审批、不托管、不发事件，返回网关原文字节不变（owner 12-30 已定，§4.4、§10 Q1、Q5）；自动幂等键不落盘。文档与工具描述把它标成「逃生口无保障」，长尾接口在装上意图壳之前只能走它。
 
 ### 1.2 ADR 0001 留下的缺口
 
@@ -79,11 +79,11 @@
 
 | 尺子 | 机制 | 章节 | 验证方式 |
 |---|---|---|---|
-| 全程留痕 | 每个动作先落 `request_prepared`（含幂等键）再发送，响应落 `response_received` / `request_failed`；落盘前字段级 + 模式级脱敏；按 `seq` 游标回放 | §4.4、§4.6、§4.7 | 金丝雀测试：mock 响应里塞假 PEM 与身份证号，断言落盘文件与返回值都不含原文，且 mock 端点确实被调用过 |
+| 全程留痕 | 每个动作先落 `request_prepared`（含幂等键）再发送，响应落 `response_received` / `request_failed`，逃生口 `wop_call_api` 同样留痕（只留痕不拦截）；落盘前字段级 + 模式级脱敏；按 `seq` 游标回放 | §4.4、§4.6、§4.7 | 金丝雀测试：mock 响应里塞假 PEM 与身份证号，断言落盘文件与返回值都不含原文，且 mock 端点确实被调用过 |
 | 开局免探路 | `wop_resume` 读一份 HEAD 快照即得任务状态、已完成步骤与证据 `seq`、待审批、待人工动作、下一步建议 | §3.2、§4.3 | E2E：重启进程后只调 `wop_resume`，断言不产生任何网关读请求即还原现场 |
-| 动作顺手安全 | 按任务意图命名与入参；长任务工具端托管；敏感写先暂停等审批；返回末尾带动态就地提醒 | §3.2、§5、§6、§3.7 | E2E：无 elicitation 客户端下 `submit=true` 停在 `awaiting_approval`，mock 网关 0 次 apply |
+| 动作顺手安全 | 按任务意图命名与入参；长任务工具端托管；敏感写先暂停等审批；返回末尾带动态就地提醒 | §3.2、§5、§6、§3.7 | E2E：无 elicitation 客户端下 W1 写停在 `awaiting_approval`、`wop_disburse(submit=true)` 返回 `blocked`，mock 网关 0 次写 |
 | 推送代替轮询 | 正常流水只写本地 journal 与 HEAD；翻转才入收件箱，挂下一次新工具调用返回末尾排空 | §7 | E2E：正常路径所有返回中不出现 `events` 键；注入失败明细后恰好 1 条事件 |
-| 外部裸接口先装壳 | 5 个意图工具覆盖首批场景；`wop_call_api` 保留为逃生口 | §1.1、§3.2、§3.5 | 既有 5 工具测试全绿且源码零改动 |
+| 外部裸接口先装壳 | 5 个意图工具覆盖首批场景；`wop_call_api` 保留为逃生口 | §1.1、§3.2、§3.5 | 既有 5 工具测试全绿；源码只有 `wop_call_api` 增加留痕，T20 三条断言全绿 |
 
 ## 3. 做：任务意图工具层
 
@@ -144,7 +144,7 @@
 - `proceed=true`：对处于 `ready` 的任务执行已批准的写请求（同一请求 MAC、同一幂等键、TTL 内）。这是重启或带外审批之后唯一的继续写入口。
 - 场景依据：统一入口对应 owner 尺子「模型不查就不会烧 Token，一推就能直接处理」，只在需要下钻时调用。
 
-**可选 `wop_batch(steps)`**（MR6，待 §10 Q3）：声明式只读编排，见 §3.8。
+**可选 `wop_batch(steps)`**（MR6，§10 Q3 已定：可选）：声明式只读编排，见 §3.8。
 
 ### 3.3 业务场景依据与优先级
 
@@ -228,7 +228,7 @@
 
 | 工具 | 现描述 | 拟改描述 | 字符 |
 |---|---|---|---:|
-| `wop_call_api` | 541 字符，4 段说明 | 底层逃生口：经网关直调已发布 API（恒 POST、Bearer Token）。不审批、不留痕，自动幂等键不落盘——写操作优先用意图工具。 | 69 |
+| `wop_call_api` | 541 字符，4 段说明 | 底层逃生口：经网关直调已发布 API（恒 POST、Bearer Token）。不审批、仅留痕，自动幂等键不落盘——写操作优先用意图工具。 | 69 |
 | `wop_api_detail` | 346 字符 | 获取单个 API 的完整定义。api 可填 API 路径（如 /staffing/open/v1/payment/apply）、接口中文名或 .md URL；匹配到多个时返回候选列表。 | 92 |
 
 描述是对模型可见的对外文本，改它不改签名与返回类型，但属于可见变化，所以放在可选的 MR6 单独评审，默认不改（§10 Q2）。文档三件套在这一层的位置不变：`wop_overview` 负责找接口，`wop_api_detail` 负责查细节，`wop_link_detail` 负责兜底取页；意图工具把它们的「每次都要查」变成「出问题才查」。
@@ -313,6 +313,7 @@ ${WOP_RECORD_DIR:-~/.wop-mcp/records}/        # 0700
 | `journal_repaired` | 启动时发现上次崩溃留下的残行 | `shard`、`line` |
 
 - 请求前落盘是硬规则：崩溃后最坏情况是「有一条 `request_prepared` 没有配对结果」，幂等键与参数都已保住（§6.4）。
+- `wop_call_api` 是 Record System 的第一个真实写入消费者（MR1，owner 12-30 已定，Q5）：一次调用留的「一条脱敏流水」在 journal 里是一组配对——请求前 `request_prepared`，返回后结果摘要 `response_received` / `request_failed`。只留痕，不审批、不托管、不发事件；落盘失败只在 stderr 警告一行，照常发送，返回不变（T20）。
 - 超过 64 KiB 的响应体落旁文件，journal 行里只留指针；响应体上限沿用 ADR 0001 的 10 MiB。
 - 幂等键允许明文落盘，它不是秘密，对账要用。
 
@@ -361,7 +362,7 @@ ${WOP_RECORD_DIR:-~/.wop-mcp/records}/        # 0700
 
 落盘即脱敏意味着能回放的是脱敏后的完整结构流水：请求发往哪个 API、带哪个幂等键、什么时候、返回什么状态与业务码、状态怎么转移、谁在哪个通道批的。它足以排障与对账，但不能还原某个收款人的完整身份证号。这与 S3、S5 一致。
 
-如果业务坚持要原文可回放，备选是本机对称密钥加密存储加 0600 密钥文件（或系统钥匙串）。一期不做，理由：密钥管理、轮换、丢失后的不可恢复都要另立设计；`WOP_TOKEN`、`Authorization`、私钥这几类无论如何不能落盘，加密并不能简化这条底线。列 §10 Q6。
+如果业务坚持要原文可回放，备选是本机对称密钥加密存储加 0600 密钥文件（或系统钥匙串）。一期不做，理由：密钥管理、轮换、丢失后的不可恢复都要另立设计；`WOP_TOKEN`、`Authorization`、私钥这几类无论如何不能落盘，加密并不能简化这条底线。一期不加密已由 owner 12-30 裁决确认（照默认，§10 Q6）。
 
 
 ## 5. 审批模型：敏感操作先暂停
@@ -420,7 +421,7 @@ ${WOP_RECORD_DIR:-~/.wop-mcp/records}/        # 0700
 
 ### 5.4 降级：无 elicitation 时用带外决定文件
 
-客户端不支持 form elicitation 时（探测为假，或调用抛异常）：
+客户端不支持 form elicitation 时（探测为假，或调用抛异常），W1 / W2 按下降级（owner 12-30 已定，照默认）；W3 不降级，直接拒绝（5.5、Q9）：
 
 1. 任务进入 `pending_approval`，返回 `status=awaiting_approval`，带 `approval_id`、脱敏摘要、`expires_at` 和决定方法（示例见附录 B）。
 2. 由本人在磁盘上写 `approvals/<approval_id>.decision`，内容是 `APPROVE` 或 `REJECT`。文件 mtime 必须晚于 `opened_at`，提前放好的文件不算数。
@@ -435,9 +436,9 @@ ${WOP_RECORD_DIR:-~/.wop-mcp/records}/        # 0700
 |---|---|---|
 | W0 | 直接执行 | 直接执行 |
 | W1 / W2 | 一次 elicitation → 发送 | 暂停 + 决定文件 → `proceed=true` 发送 |
-| W3 | elicitation + MAC 绑定 + 5 分钟 TTL | **默认拒绝**：`status=blocked`，提示改用支持 elicitation 的客户端，或由人走平台控制台 |
+| W3 | elicitation + MAC 绑定 + 5 分钟 TTL | **拒绝**（owner 12-30 已定）：`status=blocked`，提示改用支持 elicitation 的客户端，或由人走平台控制台 |
 
-W3 在无 elicitation 客户端上是否放开到决定文件，待 owner 裁决（Q9）。默认取拒绝，因为代发一旦受理不可撤回（T38）。
+W3 在无 elicitation 客户端上是否放开到决定文件，owner 已于 12-30 裁决：拒绝，不放开到决定文件（Q9）。理由是代发一旦受理不可撤回（T38）。
 
 ### 5.6 诚实边界、加固选项与不可绕过
 
@@ -452,9 +453,9 @@ W3 在无 elicitation 客户端上是否放开到决定文件，待 owner 裁决
 
 - elicitation 不一定是人点的。SDK 2.2.0 的 docstring 写明：If the client is an agent, it might decide how to handle the elicitation -- either by asking the user or automatically generating a response。客户端把弹窗交给模型自答时，主通道退化成「模型问模型」。
 - 决定文件需要本机写权限；与 MCP 服务同用户运行、且有文件写权限的模型可以自己写。
-- `wop_call_api` 是底层逃生口，不经过这套拦截器（契约冻结，§1.1）。这是已知缺口，见 Q1、Q5。
+- `wop_call_api` 是底层逃生口，不经过这套拦截器（契约冻结，§1.1）：不拦截，返回网关原文字节不变；但会写一条脱敏流水到本地 Record System（只留痕，owner 12-30 已定）。留痕不等于拦住，这仍是已知缺口，见 Q1、Q5。
 
-**加固选项**（都能做，都有代价，列为待决而非默认）：
+**加固选项**（都能做，都有代价，列为备选而非默认）：
 
 | 选项 | 挡住什么 | 挡不住什么 / 代价 |
 |---|---|---|
@@ -565,7 +566,7 @@ stdio 传输下服务端不能强塞一条消息给模型：工具结果只能�
 | b | 事件先写 `inbox/events.jsonl`，下一次新意图工具返回时在末尾带出（piggyback） | 异常时每条 ≈150 token | 落盘，不丢 | 主通道 |
 | c | 主动通道：MCP logging（`ctx.log`）、`notifications/resources/updated`（`wop://head`、`wop://events/pending`）、`subscriptions/listen` | 取决于客户端 | 不保证 | 尽力而为，可选 |
 
-- b 只挂新意图工具，不挂既有 5 工具（T9）：`wop_call_api` 返回网关原始 JSON 字符串，文档类工具返回 markdown 原文，在末尾拼接会破坏调用方的解析。
+- b 只挂新意图工具，不挂既有 5 工具（T9）：`wop_call_api` 返回网关原始 JSON 字符串，文档类工具返回 markdown 原文，在末尾拼接会破坏调用方的解析。逃生口的留痕流水不产生事件，被网关拒绝时同样不推（只留痕，不发事件，§4.4）。
 - c 不可依赖的依据：SDK 2.2.0 `mcp/server/subscriptions.py` 的说明是 Delivery is fire-and-forget with no replay: a dropped stream is not resumable - clients re-listen and refetch。所以 c 只负责提示「有更新」，数据仍以收件箱为准。是否实现见 Q15。
 
 ### 7.2 事件格式：因果自包含
@@ -662,7 +663,7 @@ stdio 传输下服务端不能强塞一条消息给模型：工具结果只能�
 
 | 期 | draft PR 标题 | 目标与交付物 | 非测试行数（估 / +20%） | E2E 演示 |
 |---|---|---|---|---|
-| MR1 | `feat(mcp): add record system foundation` | 记录根与账户分桶、原子写与提交顺序、journal 与分片、HEAD、脱敏表、保留清理、只读资源 `wop://head` | 约 450 / 540 | ④（函数级） |
+| MR1 | `feat(mcp): add record system foundation` | 记录根与账户分桶、原子写与提交顺序、journal 与分片、HEAD、脱敏表、保留清理、只读资源 `wop://head`、`wop_call_api` 留痕（只留痕不拦截，T20） | 约 450 / 540 | ④ 与 T20 断言（函数级） |
 | MR2 | `feat(mcp): add approval subsystem` | 分级表、审批单与 `request_mac`、elicitation 主通道、决定文件降级、TTL、统一发送函数与拦截器 | 约 360 / 432 | ③（函数级，用测试专用写工具） |
 | MR3 | `feat(mcp): add job engine and event inbox` | 状态机、提交协议、ticker 与租约、对账与尾部修复、退避、收件箱与 piggyback、`wop_resume`、`wop_job`、提醒框架 | 约 680 / 816 | ①②④（引擎级） |
 | MR4 | `feat(mcp): add disburse and sub-merchant tools` | `wop_disburse`、`wop_onboard_submerchant`、授权预检、代发与子商户推进规则、提醒 R1/R4–R8 | 约 620 / 744 | ①②③④ 全链路 |
@@ -690,7 +691,7 @@ stdio 传输下服务端不能强塞一条消息给模型：工具结果只能�
 |---|---|---|
 | ① 正常流水 0 额外事件 | 代发受理，随后查询全部 `00` | 受理返回与之后两次 `wop_job` 返回里都没有 `events` 键；`inbox/events.jsonl` 为 0 行；mock 写端点命中 1 次 |
 | ② 异常推送 1 条自包含事件 | 查询第 2 次返回 1 笔 `02` | 下一次返回的 `events` 恰好 1 条、九个字段齐全；按 `evidence.seq_range` 读出的 journal 行与事件一致，且不含身份证、手机号原值；同一翻转再查不重复推 |
-| ③ 敏感操作停在审批 | 客户端不支持 elicitation，调 `wop_disburse(submit=True)` | mock 写端点命中 0 次；journal 有 `approval_opened`（金丝雀，证明请求走到了拦截点）；返回 `status=awaiting_approval`；写入 `APPROVE` 决定文件后 `wop_job(proceed=True)` 使写端点命中 1 次；审批后改参数再 `proceed` 被拒 |
+| ③ 敏感操作停在审批 | 客户端不支持 elicitation，调 W1 写 `wop_onboard_submerchant`，再调 W3 写 `wop_disburse(submit=True)` | W1：mock 写端点命中 0 次；journal 有 `approval_opened`（金丝雀，证明请求走到了拦截点）；返回 `status=awaiting_approval`；写入 `APPROVE` 决定文件后 `wop_job(proceed=True)` 使写端点命中 1 次；审批后改参数再 `proceed` 被拒。W3（owner 12-30 已定，Q9）：返回 `status=blocked`，不开审批单，写端点仍为 0 次 |
 | ④ HEAD 快照可下钻原始流水 | 跑完 ①② 之后 | `HEAD.json` 里 `recent_done` 的 `evidence_seq` 在磁盘上都存在；`wop_job(view="raw", cursor=…)` 返回的 `seq` 连续，行号与 journal 文件一致 |
 
 ### 9.3 每期的验收 Proof
@@ -698,36 +699,36 @@ stdio 传输下服务端不能强塞一条消息给模型：工具结果只能�
 | 项 | 要求 |
 |---|---|
 | 修前红 / 修后绿 | 该期的先行失败清单在实现前全红、实现后全绿，PR 描述贴清单和两次运行输出 |
-| 既有 5 工具 | 基线 `133 passed` 保持全绿；这 5 个函数的签名、返回类型、函数体在 diff 中零改动（MR6 只动 docstring） |
+| 既有 5 工具 | 基线 `133 passed` 保持全绿；这 5 个函数的签名、返回类型在 diff 中零改动；函数体只有 `wop_call_api` 在 MR1 增加留痕（Q5），其余零改动（MR6 只动 docstring） |
 | 执行数 | PR 描述贴 `N passed` 与覆盖率：基线 `133 passed` / `97.09%`，只增不减 |
 | 范围 | `git diff --stat` 只含该期清单内的文件 |
 | 演示 | 该期对应的 E2E 演示命令可重跑，golden 比对通过 |
 
 基线实测口径：分支 `feat/item233-tool-layer-design` 在未改动任何 `.py` 的情况下跑 pre-push 同一条命令的结果（见本设计稿所在 PR 的描述）。
 
-## 10. 待决问题清单
+## 10. 问题清单与 owner 裁决
 
-不裁决时按下表的默认做法执行；都需要 owner 拍板，除了标注「实现期」的两项。
+「默认做法」列是设计时给出的默认。owner 已于 2026-12-30 裁决全部 17 项，见末列：Q5 改判为接入留痕——`wop_call_api` 只写一条脱敏流水到本地 Record System，不审批、不托管、不发事件，返回网关原文字节不变；Q9 维持拒绝；其余 15 项照默认，标注「实现期」的两项按默认在实现期核对。
 
-| 编号 | 问题 | 不裁决时的默认做法 |
-|---|---|---|
-| Q1 | 是否允许在 `wop_call_api` 内部接入审批拦截（行为变化，签名与返回类型不变） | 不改；把「资金类写可经逃生口绕过审批」写进工具描述与 README |
-| Q2 | 既有 5 工具的描述精简是否启用 | 不改；MR6 评审通过后再启用 |
-| Q3 | `wop_run_script`（受限脚本）是否立项；`wop_batch` 是否做 | 都不做为必做项；`wop_batch` 留在可选 MR6，`wop_run_script` 不做 |
-| Q4 | 长尾敏感写（`sub-mch/withdraw`、物流下单与撤销等）是否装壳 | 一期走逃生口并标注；二期按场景依据逐个装壳 |
-| Q5 | 既有 `wop_call_api` 是否接入留痕（内部记一条脱敏流水，返回不变） | 不接入；返回保持网关原文 |
-| Q6 | 记录原文是否加密存储 | 不加密：0700/0600 加脱敏；需要时另立设计 |
-| Q7 | 记录保留期的默认值；是否自动清理 | 默认 30 天，启动对账时自动清理；`.salt` 不删 |
-| Q8 | `transaction/query` 是否进 `wop_job(view="statement")` | 一期不做 |
-| Q9 | W3 资金类在无 elicitation 客户端上，拒绝还是降级到决定文件 | 拒绝 |
-| Q10 | 物流二期的范围与优先子场景 | 不排期，等场景依据 |
-| Q11 | 各域成功码字面量、`batchStatus` 取值、代发典型结算时长（用于校准退避与 TTL） | 实现期从公开文档逐字核对，用 mock 网关校准（实现期） |
-| Q12 | 是否跟进 MCP tasks；是否提供 Streamable HTTP 常驻传输 | 不依赖 tasks；一期只做 stdio |
-| Q13 | `action_link` 与回单 `voucher` 的回显策略：显式索取还是默认返回 | 显式索取（`wop_job(view="action_link")`、`view="receipt"`） |
-| Q14 | 大批量明细的入参方式：逐条传还是文件 | 一期逐条传；超过多少条需要文件方式实现期再定（实现期） |
-| Q15 | 主动通道（logging、`resources/updated`）是否实现 | 不实现，只保留 piggyback |
-| Q16 | 多账户是否共享记录根；`acct` 派生方式是否合适 | 共享根、按凭证分桶 |
-| Q17 | 每期是否先合入 main 再开下一期 | 串行合入 |
+| 编号 | 问题 | 默认做法 | 裁决（owner 12-30） |
+|---|---|---|---|
+| Q1 | 是否允许在 `wop_call_api` 内部接入审批拦截（行为变化，签名与返回类型不变） | 不改；把「资金类写可经逃生口绕过审批」写进工具描述与 README | 不拦截，照默认 |
+| Q2 | 既有 5 工具的描述精简是否启用 | 不改；MR6 评审通过后再启用 | 照默认 |
+| Q3 | `wop_run_script`（受限脚本）是否立项；`wop_batch` 是否做 | 都不做为必做项；`wop_batch` 留在可选 MR6，`wop_run_script` 不做 | 照默认 |
+| Q4 | 长尾敏感写（`sub-mch/withdraw`、物流下单与撤销等）是否装壳 | 一期走逃生口并标注；二期按场景依据逐个装壳 | 照默认 |
+| Q5 | 既有 `wop_call_api` 是否接入留痕（内部记一条脱敏流水，返回不变） | 不接入；返回保持网关原文 | **改判**：接入留痕——只写一条脱敏流水到本地 Record System，不审批、不托管、不发事件，返回网关原文字节不变（§4.4、T20） |
+| Q6 | 记录原文是否加密存储 | 不加密：0700/0600 加脱敏；需要时另立设计 | 照默认（不加密） |
+| Q7 | 记录保留期的默认值；是否自动清理 | 默认 30 天，启动对账时自动清理；`.salt` 不删 | 照默认 |
+| Q8 | `transaction/query` 是否进 `wop_job(view="statement")` | 一期不做 | 照默认 |
+| Q9 | W3 资金类在无 elicitation 客户端上，拒绝还是降级到决定文件 | 拒绝 | **拒绝**，照默认 |
+| Q10 | 物流二期的范围与优先子场景 | 不排期，等场景依据 | 照默认 |
+| Q11 | 各域成功码字面量、`batchStatus` 取值、代发典型结算时长（用于校准退避与 TTL） | 实现期从公开文档逐字核对，用 mock 网关校准（实现期） | 照默认（实现期核对） |
+| Q12 | 是否跟进 MCP tasks；是否提供 Streamable HTTP 常驻传输 | 不依赖 tasks；一期只做 stdio | 照默认 |
+| Q13 | `action_link` 与回单 `voucher` 的回显策略：显式索取还是默认返回 | 显式索取（`wop_job(view="action_link")`、`view="receipt"`） | 照默认 |
+| Q14 | 大批量明细的入参方式：逐条传还是文件 | 一期逐条传；超过多少条需要文件方式实现期再定（实现期） | 照默认（实现期再定） |
+| Q15 | 主动通道（logging、`resources/updated`）是否实现 | 不实现，只保留 piggyback | 照默认 |
+| Q16 | 多账户是否共享记录根；`acct` 派生方式是否合适 | 共享根、按凭证分桶 | 照默认 |
+| Q17 | 每期是否先合入 main 再开下一期 | 串行合入 | 照默认 |
 
 ## 附录 A. taste & design decisions 清单（含考虑过的备选）
 
@@ -754,7 +755,7 @@ stdio 传输下服务端不能强塞一条消息给模型：工具结果只能�
 | T17 | 新工具返回紧凑 JSON 文本 | 解析稳定、键序固定、省 token，与 `wop_call_api` 风格一致 | dict 返回：键序与紧凑度不受控；markdown：解析靠正则 |
 | T18 | 开局入口做成工具 `wop_resume` | 工具调用是模型最可靠的触发点，还能顺手排空事件 | 只读资源 `wop://head`：模型不一定主动读；靠 `instructions`：静态文本，带不出当前状态 |
 | T19 | 物流放二期 | 30 个接口、下单入参 25 个以上，还与地址簿接口联动，缺少高频场景依据 | 一期给 `order/create` 做一个壳：场景依据不足，等于凭猜测造工具 |
-| T20 | 长尾敏感写一期走逃生口 | 契约冻结，不能改 `wop_call_api`；装壳要等场景依据 | 在 `wop_call_api` 内部加审批拦截：改了行为，见 Q1 |
+| T20 | 长尾敏感写一期走逃生口；逃生口只留痕不拦截（owner 12-30 已定，Q1、Q5） | 契约冻结，签名与返回不能改；装壳要等场景依据。验收：`wop_call_api` 返回逐字节不变、不弹审批，且一次调用恰好落一组配对的脱敏流水（请求前 `request_prepared` + 返回后 `response_received` / `request_failed`），不含 Token | 在 `wop_call_api` 内部加审批拦截：改了行为，owner 已否决（Q1）；完全不接入记录：出了事查不到发过什么（Q5 的原默认，已改判） |
 | T21 | 授权预检做成软门禁 | `/app/capabilities` 反映的是应用授权，粒度未必到单个接口，硬拦可能误拦 | 不预检：等到 `OP_GW_1003` 才发现，白走一轮审批；硬门禁：误拦的代价高 |
 | T22 | 不做 Python 沙箱，先做声明式 `wop_batch` | 执行模型写的代码等于开一个任意写入口；只读白名单的声明式编排够用 | `wop_run_script(code)`：见 Q3 |
 | T23 | 退避 5 秒起、每次 ×2、封顶 300 秒 | 代发通常分钟级出结果，封顶 300 秒不至于耗尽 6 小时窗口 | 每次 ×1.5、封顶 60 秒：重试次数更多，对网关压力大；封顶 10 分钟：出结果后要等很久才被发现 |
@@ -772,7 +773,7 @@ stdio 传输下服务端不能强塞一条消息给模型：工具结果只能�
 | T35 | piggyback 每次返回至多 5 条 | 异常堆积时不能让一次返回被事件淹没 | 不设上限：违背「异常才推」的初衷；上限 1 条：多个任务同时翻转时要多次往返 |
 | T36 | 回放只读 | 「可回放」的价值是核对，不是重执行 | 提供 `replay=True`：等于一个不审批的写入口 |
 | T37 | `sign/create` 归 W1 | 它提交身份证照片与认证回跳地址，是写操作（S7） | 免审批：违反 S7 |
-| T38 | W3 在无 elicitation 客户端上默认拒绝 | 代发受理后不可撤回 | 降级到决定文件：见 Q9 |
+| T38 | W3 在无 elicitation 客户端上拒绝（owner 12-30 已定，Q9） | 代发受理后不可撤回 | 降级到决定文件：owner 已否决 |
 | T39 | 服务端 `instructions` 写一句静态提示 | 零成本补充，但它带不出当前状态，不能代替 `wop_resume` | 不写：新会话可能永远不调 `wop_resume` |
 | T40 | 体量与 token 的测量口径：紧凑 JSON 字符数乘 0.5 | 可脚本复跑，不依赖具体分词器 | 用 tokenizer 实数：不同模型的 tokenizer 不同，数字不可迁移 |
 | T41 | 请求原文只在内存，磁盘只留脱敏摘要与 `request_mac` | §4.6 不允许落原文；重启后用相同参数重调即可按 MAC 认领审批单 | 落盘原文：违反 §4.6；加密落盘：见 Q6 |
@@ -788,11 +789,13 @@ stdio 传输下服务端不能强塞一条消息给模型：工具结果只能�
 {"seq":425,"ts":"2026-12-30T08:00:05Z","type":"job_transition","tool":"wop_disburse","job_id":"job_7f3a","step":"apply","trace_id":"…","from":"unknown","to":"running"}
 ```
 
-`wop_disburse(submit=True)` 在不支持 elicitation 的客户端上的返回：
+`wop_start_signing` 在不支持 elicitation 的客户端上的返回（W1 降级到决定文件，5.4）：
 
 ```json
-{"status":"awaiting_approval","job_id":"job_7f3a","data":{"approval_id":"apr_9c1","level":"W3","summary":"POST /staffing/open/v1/payment/apply，30 人，总金额 ¥30,000.00，实发 ¥29,700.00，批次 B…","expires_at":"2026-12-30T08:05:00Z","how_to_decide":"由本人在记录目录的 approvals/apr_9c1.decision 写入 APPROVE 或 REJECT"},"reminder":"审批单 5 分钟内有效；本人确认后用 wop_job(job_id=\"job_7f3a\", proceed=true) 继续；改参数需重新审批。"}
+{"status":"awaiting_approval","job_id":"job_9c02","data":{"approval_id":"apr_4e8b","level":"W1","summary":"POST /staffing/open/v1/sign/create，灵工 张*#fp:3b91ad，项目 P…","expires_at":"2026-12-30T08:10:00Z","how_to_decide":"由本人在记录目录的 approvals/apr_4e8b.decision 写入 APPROVE 或 REJECT"},"reminder":"审批单 10 分钟内有效；本人确认后用 wop_job(job_id=\"job_9c02\", proceed=true) 继续；改参数需重新审批。"}
 ```
+
+同一客户端上调 `wop_disburse(submit=True)` 走不到审批这一步：W3 直接拒绝，返回 `status=blocked` 和换用支持 elicitation 的客户端的提示（5.5，owner 12-30 已定，Q9）。
 
 ## 附录 C. 设计自检对照
 
@@ -807,6 +810,6 @@ stdio 传输下服务端不能强塞一条消息给模型：工具结果只能�
 | 就地提醒 | §3.7 | 规则 R1–R8 |
 | token 预算对比 | §8 | 实测 schema 体量表加任务级估算与假设 |
 | 分期 MR 计划 | §9 | 六期表，含行数、依赖、测试策略、验收断言 |
-| 待决问题清单 | §10 | Q1–Q17，各带默认做法 |
+| 问题清单与 owner 裁决 | §10 | Q1–Q17，各带默认做法与 owner 12-30 裁决 |
 | taste & design decisions 及备选 | 附录 A | T1–T42，每条带备选与放弃原因 |
 | 五把尺子 | §2 | 每把尺子对应章节与验证方式 |
