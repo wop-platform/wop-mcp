@@ -16,7 +16,7 @@ from typing import Any, Dict
 
 from mcp.server import MCPServer
 
-from . import __version__, config, http_utils
+from . import __version__, config, http_utils, records
 from .doc_center import (
     ApiAmbiguousError,
     ApiNotFoundError,
@@ -190,10 +190,20 @@ def wop_call_api(
         headers["Idempotency-Key"] = idempotency_key or uuid.uuid4().hex
     elif idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
+    key_source = "explicit" if idempotency_key else "auto" if "Idempotency-Key" in headers else "none"
+    span = records.CallSpan(api_path, idempotency_key or None, key_source, body)
     try:
-        return http_utils.call_api("POST", gateway + api_path, body=body, headers=headers)
+        with span:
+            span.response = http_utils.call_api("POST", gateway + api_path, body=body, headers=headers)
     except http_utils.ApiCallError as exc:
         return str(exc)
+    return span.response
+
+
+@mcp.resource("wop://head", name="head", mime_type="application/json")
+def head_snapshot() -> str:
+    """HEAD.json 快照（raw_cursor / updated_at；MR1 其余字段为初始值）。"""
+    return records.head_json()
 
 
 def main() -> None:
