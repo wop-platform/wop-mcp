@@ -66,11 +66,11 @@ def gateway(tmp_path):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            seen.append((self.path, self.headers.get("Authorization")))
+            seen.append((self.path, self.headers.get("Authorization"), self.headers.get("Idempotency-Key")))
             status, payload = (400, FAIL) if self.path == "/fail" else (200, OK)
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Content-Length", str(len(payload.encode())))
             self.end_headers()
             self.wfile.write(payload.encode())
 
@@ -131,7 +131,9 @@ def test_stdio_server_records_calls_against_local_https_gateway(monkeypatch, tmp
     assert ok.content[0].text == direct_ok == OK
     assert fail.content[0].text == str(raised.value) and fail.content[0].text.startswith("HTTP 400 url=")
     assert (before["raw_cursor"], before["updated_at"], after["raw_cursor"]) == (0, None, 4)
-    assert seen[:2] == [("/ok", f"Bearer {TOKEN}"), ("/fail", f"Bearer {TOKEN}")]
+    assert [(path, auth) for path, auth, _ in seen[:2]] == [("/ok", f"Bearer {TOKEN}"), ("/fail", f"Bearer {TOKEN}")]
+    key_ok, key_fail = seen[0][2], seen[1][2]
+    assert key_ok and key_fail and key_ok != key_fail
 
     rows = [json.loads(row) for row in (bucket / "journal" / "000001.jsonl").read_text().splitlines()]
     for row in rows:
@@ -139,18 +141,17 @@ def test_stdio_server_records_calls_against_local_https_gateway(monkeypatch, tmp
         if "elapsed_ms" in row:
             row["elapsed_ms"] = "<ms>"
     common = {"ts": "<ts>", "tool": "wop_call_api", "job_id": None, "step": None}
-    error = str(raised.value).replace(base + "/fail", f"{base}/fail#fp:{fp(base + '/fail')}")
     assert rows == [
-        {**common, "seq": 1, "type": "request_prepared", "trace_id": None, "api": "/ok", "idempotency_key": None, "idempotency_key_source": "auto",
+        {**common, "seq": 1, "type": "request_prepared", "trace_id": None, "api": "/ok", "idempotency_key": key_ok, "idempotency_key_source": "auto",
          "request": {"batchNo": "B-E2E-1", "payee": {"accountName": f"张*#fp:{fp('张三丰')}", "accountNo": f"****{ACCOUNT[-4:]}#fp:{fp(ACCOUNT)}"},
                      "userMobile": f"138****5678#fp:{fp('13800005678')}"},
          "blob": None, "request_bytes": len(BODY.encode())},
-        {**common, "seq": 2, "type": "response_received", "trace_id": "trace-e2e-1", "pair_seq": 1, "elapsed_ms": "<ms>", "http_status": None, "code": "OP_0000",
+        {**common, "seq": 2, "type": "response_received", "trace_id": "trace-e2e-1", "pair_seq": 1, "elapsed_ms": "<ms>", "http_status": 200, "code": "OP_0000",
          "response": {"code": "OP_0000", "traceId": "trace-e2e-1", "data": {"uscc": "91440300MA5E2X8L", "amount": "<REDACTED>"}}, "blob": None, "bytes": len(OK.encode())},
-        {**common, "seq": 3, "type": "request_prepared", "trace_id": None, "api": "/fail", "idempotency_key": None, "idempotency_key_source": "auto",
+        {**common, "seq": 3, "type": "request_prepared", "trace_id": None, "api": "/fail", "idempotency_key": key_fail, "idempotency_key_source": "auto",
          "request": {}, "blob": None, "request_bytes": 2},
-        {**common, "seq": 4, "type": "request_failed", "trace_id": None, "pair_seq": 3, "elapsed_ms": "<ms>",
-         "error_class": "ApiCallError", "error": error},
+        {**common, "seq": 4, "type": "response_received", "trace_id": None, "pair_seq": 3, "elapsed_ms": "<ms>", "http_status": 400, "code": "OP_GW_1001",
+         "response": {"code": "OP_GW_1001", "msg": "<REDACTED>"}, "blob": None, "bytes": len(FAIL.encode())},
     ]
 
     paths = [path for path in records_dir.rglob("*")]

@@ -360,6 +360,7 @@ class CallSpan:
     def __init__(self, api: str, idempotency_key: str | None, key_source: str, request: str | None) -> None:
         self.api, self.key, self.source, self.request = api, idempotency_key, key_source, request
         self.response: str | None = None
+        self.status: int | None = None
         self.seq: int | None = None
         self._start = 0.0
         self._warned = False
@@ -388,10 +389,9 @@ class CallSpan:
 
 def _request_row(span: CallSpan):
     def build(seq: int, bucket: Path, salt: bytes) -> dict:
-        row = {"type": "request_prepared", "api": _scrub(span.api, salt, pii=True), "idempotency_key": None,
+        row = {"type": "request_prepared", "api": _scrub(span.api, salt, pii=True),
+               "idempotency_key": _scrub(span.key, salt) if span.key else None,
                "idempotency_key_source": span.source}
-        if span.source == "explicit":
-            row["idempotency_key"] = _scrub(span.key, salt)
         row.update(_inline(bucket, seq, "request", "request_bytes", _prepared(span.request, salt)))
         return row
     return build
@@ -400,12 +400,17 @@ def _request_row(span: CallSpan):
 def _result_row(span: CallSpan, exc_type, exc):
     def build(seq: int, bucket: Path, salt: bytes) -> dict:
         elapsed = int((time.monotonic() - span._start) * 1000)
-        if exc_type is not None:
-            return {"type": "request_failed", "pair_seq": span.seq, "elapsed_ms": elapsed, "error_class": exc_type.__name__,
-                    "error": _scrub(str(exc), salt, pii=True)[:ERROR_CHARS]}
-        value, compact, size = _prepared(span.response, salt)
+        if exc_type is None:
+            value, compact, size = _prepared(span.response, salt)
+            status = span.status
+        elif getattr(exc, "status", None) is not None:
+            value, compact, size = _prepared(getattr(exc, "body", None), salt)
+            status = exc.status
+        else:
+            return {"type": "request_failed", "pair_seq": span.seq, "http_status": None, "elapsed_ms": elapsed,
+                    "error_class": exc_type.__name__, "error": _scrub(str(exc), salt, pii=True)[:ERROR_CHARS]}
         code, trace = (value.get("code"), value.get("traceId")) if isinstance(value, dict) else (None, None)
-        row = {"type": "response_received", "pair_seq": span.seq, "elapsed_ms": elapsed, "http_status": None,
+        row = {"type": "response_received", "pair_seq": span.seq, "elapsed_ms": elapsed, "http_status": status,
                "code": code if isinstance(code, str) else None, "trace_id": trace if isinstance(trace, str) else None}
         row.update(_inline(bucket, seq, "response", "bytes", (value, compact, size)))
         return row

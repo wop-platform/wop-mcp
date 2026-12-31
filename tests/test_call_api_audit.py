@@ -65,7 +65,7 @@ def test_persisted_request_and_response_are_redacted(harness):
     assert prepared["request"] == masked_body(harness)
     assert prepared["request_bytes"] == len(PII_BODY.encode())
     assert received["response"] == {"code": "OP_0000", "traceId": "trace-1", "data": {"uscc": "91440300MA5E2X8L", "amount": "<REDACTED>"}}
-    assert (received["code"], received["trace_id"], received["http_status"]) == ("OP_0000", "trace-1", None)
+    assert (received["code"], received["trace_id"], received["http_status"]) == ("OP_0000", "trace-1", 200)
     assert received["bytes"] == len(OK_RESPONSE.encode())
     raw = harness.raw().decode()
     for secret in ("张三丰", "6222020200012345678", "13800005678"):
@@ -95,6 +95,7 @@ def test_gateway_error_is_recorded_then_returned_as_before(harness):
     assert [(row["type"], row.get("pair_seq")) for row in rows] == [("request_prepared", None), ("request_failed", 1)]
     assert result == str(harness.reply)
     failed = rows[1]
+    assert failed["http_status"] is None
     assert (failed["error_class"], rows[0]["idempotency_key"], rows[0]["idempotency_key_source"]) == (
         "ApiCallError",
         "order-1",
@@ -125,14 +126,15 @@ def test_interrupt_leaves_the_request_unpaired(harness):
     assert [row["type"] for row in harness.rows()] == ["request_prepared"]
 
 
-def test_auto_idempotency_key_is_never_persisted(harness):
+def test_auto_idempotency_key_value_is_persisted(harness):
     harness.reply = OK_RESPONSE
     wop_main.wop_call_api("/pay", body="{}")
 
     rows = harness.rows()
     assert [row["type"] for row in rows] == PAIR
-    assert (rows[0]["idempotency_key"], rows[0]["idempotency_key_source"]) == (None, "auto")
-    assert harness.calls[0]["headers"]["Idempotency-Key"] not in harness.raw().decode()
+    key = harness.calls[0]["headers"]["Idempotency-Key"]
+    assert (rows[0]["idempotency_key"], rows[0]["idempotency_key_source"]) == (key, "auto")
+    assert key in harness.raw().decode()
 
 
 def test_key_source_follows_the_request_header(harness):

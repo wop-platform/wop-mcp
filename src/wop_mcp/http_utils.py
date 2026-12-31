@@ -11,6 +11,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from typing import NamedTuple
 
 from . import __version__, config
 
@@ -52,8 +53,20 @@ class DownloadError(RuntimeError):
     """下载失败（含 URL 与原因，供 MCP 工具直接以字符串外显）。"""
 
 
+class ApiResponse(NamedTuple):
+    """网关响应：正文 + 真实 HTTP 状态码（供留痕记录 http_status）。"""
+
+    body: str
+    status: int
+
+
 class ApiCallError(RuntimeError):
     """网关调用失败（含 HTTP 状态与响应体，供 MCP 工具直接以字符串外显）。"""
+
+    def __init__(self, message: str, *, status: int | None = None, body: str | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.body = body
 
 
 def download_content(url: str, timeout: float | None = None) -> str:
@@ -106,6 +119,21 @@ def call_api(
     Raises:
         ApiCallError: 网络失败或 HTTP 非 2xx。
     """
+    return call_api_response(method, url, body=body, headers=headers, timeout=timeout).body
+
+
+def call_api_response(
+    method: str,
+    url: str,
+    body: str = "",
+    headers: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> ApiResponse:
+    """同 call_api，但返回正文与真实 HTTP 状态码，供留痕写 `response_received.http_status`。
+
+    Raises:
+        ApiCallError: 网络失败或 HTTP 非 2xx；HTTP 错误响应带 `status`/`body`，无 HTTP 响应时两者为 None。
+    """
     if timeout is None:
         timeout = config.http_timeout_seconds()
     request_headers = {"User-Agent": f"wop-mcp/{__version__}", "Content-Type": "application/json"}
@@ -116,10 +144,14 @@ def call_api(
             url, data=data, headers=request_headers, method=method.upper()
         )
         with _OPENER.open(request, timeout=timeout) as response:
-            return _read_body(response, url, timeout)
+            return ApiResponse(_read_body(response, url, timeout), response.status)
     except urllib.error.HTTPError as exc:
-        detail = _error_excerpt(exc.read(MAX_ERROR_BODY_BYTES))
-        raise ApiCallError(f"HTTP {exc.code} url={url} 响应={detail}") from exc
+        raw = exc.read(MAX_ERROR_BODY_BYTES)
+        raise ApiCallError(
+            f"HTTP {exc.code} url={url} 响应={_error_excerpt(raw)}",
+            status=exc.code,
+            body=raw.decode("utf-8", errors="replace"),
+        ) from exc
     except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         raise ApiCallError(f"HTTP 请求失败 url={url} 原因={exc}") from exc
     except ValueError:

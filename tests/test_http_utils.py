@@ -10,6 +10,7 @@ from wop_mcp import http_utils
 class _FakeResponse:
     def __init__(self, payload: bytes):
         self._payload = payload
+        self.status = 200
 
     def read(self, size: int = -1) -> bytes:
         if size is None or size < 0:
