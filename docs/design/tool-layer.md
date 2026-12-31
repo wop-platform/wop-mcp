@@ -36,11 +36,11 @@
 
 - 它返回的是网关响应正文本身，调用方直接 `json.loads`。改成 dict、结构化信封或在末尾追加事件文本，都会破坏所有既有调用方。
 - `tests/test_call_api_contract.py` 把它的行为钉死为网关契约的镜像（ADR 0001 的 Consequences 要求契约变化时同步本仓与该测试）。
-- 它只留痕不拦截：每次调用只写一条脱敏流水到本地 Record System，不审批、不托管、不发事件，返回网关原文字节不变（owner 12-30 已定，§4.4、§10 Q1、Q5）；自动幂等键不落盘。文档与工具描述把它标成「逃生口无保障」，长尾接口在装上意图壳之前只能走它。
+- 它只留痕不拦截：每次调用只写一条脱敏流水到本地 Record System，不审批、不托管、不发事件，返回网关原文字节不变（owner 12-30 已定，§4.4、§10 Q1、Q5）；自动幂等键值落盘（journal 可查回）。文档与工具描述把它标成「逃生口无保障」，长尾接口在装上意图壳之前只能走它。
 
 ### 1.2 ADR 0001 留下的缺口
 
-1. 自动生成的 `Idempotency-Key` 不落盘：工具超时或失败后重试会换新 key，可能重复执行写操作。
+1. 自动生成的 `Idempotency-Key` 值落盘（journal 可查回复用），但工具超时或失败后重试仍会换新 key，可能重复执行写操作。
 2. 单次不重试、不跟随 3xx（这两条本身正确，保留）：重试与对账只能由模型编排，于是出现「隔几秒查一次」的轮询。
 3. 发出去过什么、收到什么没有任何记录，换会话只能重新拉接口猜现状。
 
@@ -228,7 +228,7 @@
 
 | 工具 | 现描述 | 拟改描述 | 字符 |
 |---|---|---|---:|
-| `wop_call_api` | 541 字符，4 段说明 | 底层逃生口：经网关直调已发布 API（恒 POST、Bearer Token）。不审批、仅留痕，自动幂等键不落盘——写操作优先用意图工具。 | 69 |
+| `wop_call_api` | 541 字符，4 段说明 | 底层逃生口：经网关直调已发布 API（恒 POST、Bearer Token）。不审批、仅留痕，自动幂等键值落盘可查回——写操作优先用意图工具。 | 69 |
 | `wop_api_detail` | 346 字符 | 获取单个 API 的完整定义。api 可填 API 路径（如 /staffing/open/v1/payment/apply）、接口中文名或 .md URL；匹配到多个时返回候选列表。 | 92 |
 
 描述是对模型可见的对外文本，改它不改签名与返回类型，但属于可见变化，所以放在可选的 MR6 单独评审，默认不改（§10 Q2）。文档三件套在这一层的位置不变：`wop_overview` 负责找接口，`wop_api_detail` 负责查细节，`wop_link_detail` 负责兜底取页；意图工具把它们的「每次都要查」变成「出问题才查」。
@@ -303,9 +303,9 @@ ${WOP_RECORD_DIR:-~/.wop-mcp/records}/        # 0700
 
 | `type` | 何时写 | 关键字段 |
 |---|---|---|
-| `request_prepared` | 发送前，`fsync` 完成后才发请求 | `api`、`idempotency_key`（仅写请求）、`request_mac`、`attempt`、`request`（脱敏后）、`approval_id`、`decision_note` |
-| `response_received` | 读完响应 | `pair_seq`、`http_status`、`elapsed_ms`、`code`、`trace_id`、`response`（脱敏后）或 `blob`（旁文件指针：文件名、sha256、字节数） |
-| `request_failed` | 超时、连接失败、读取失败 | `pair_seq`、`error_class`、`elapsed_ms` |
+| `request_prepared` | 发送前，`fsync` 完成后才发请求 | `api`、`idempotency_key`（有键时记真实键值：缺省自动键与显式键同等落盘，无键为 `null`）、`idempotency_key_source`（`auto`/`explicit`/`none`）、`request_mac`、`attempt`、`request`（脱敏后）、`approval_id`、`decision_note` |
+| `response_received` | 读完响应（含 3xx/4xx/5xx 错误响应） | `pair_seq`、`http_status`、`elapsed_ms`、`code`、`trace_id`、`response`（脱敏后）或 `blob`（旁文件指针：文件名、sha256、字节数） |
+| `request_failed` | 超时、连接失败、读取失败等没有 HTTP 响应的失败 | `pair_seq`、`http_status`（恒为 `null`）、`error_class`、`elapsed_ms` |
 | `approval_opened` / `approval_approved` / `approval_rejected` / `approval_expired` / `approval_consumed` | 审批单状态变化 | `approval_id`、`channel`、`level`、`request_mac` |
 | `job_transition` | 状态机每次转移 | `from`、`to`、`reason`、`evidence_seq` |
 | `event_raised` / `event_delivered` | 事件入箱 / 被某次工具返回带走 | `event_id`、`fingerprint`、`via` |
@@ -316,6 +316,7 @@ ${WOP_RECORD_DIR:-~/.wop-mcp/records}/        # 0700
 - `wop_call_api` 是 Record System 的第一个真实写入消费者（MR1，owner 12-30 已定，Q5）：一次调用留的「一条脱敏流水」在 journal 里是一组配对——请求前 `request_prepared`，返回后结果摘要 `response_received` / `request_failed`。只留痕，不审批、不托管、不发事件；落盘失败只在 stderr 警告一行，照常发送，返回不变（T20）。
 - 超过 64 KiB 的响应体落旁文件，journal 行里只留指针；响应体上限沿用 ADR 0001 的 10 MiB。
 - 幂等键允许明文落盘，它不是秘密，对账要用。
+- `http_status` 记网关响应的真实 HTTP 状态码：2xx 成功与 3xx/4xx/5xx 错误响应都写 `response_received`（3xx 不跟随，记 3xx）；没有 HTTP 响应的失败（连接失败、超时、DNS 等）写 `request_failed`，`http_status` 为 `null`。
 
 ### 4.5 幂等键的两层
 
@@ -324,7 +325,7 @@ ${WOP_RECORD_DIR:-~/.wop-mcp/records}/        # 0700
 | 业务幂等键 | `batchNo`（companyId 维度唯一，文档注明即幂等键） | `job.json.business_keys`、`request_prepared.request` | 必须复用 |
 | 网关幂等键 | `Idempotency-Key: wopmcp.<job_id>.<step>`，确定性派生 | `job.json.idempotency_keys`、`request_prepared.idempotency_key` | 必须复用 |
 
-- 确定性派生意味着不需要「记住」随机 key：只要 `job_id` 在，key 就能重算，且符合网关的 1–128 位 `A-Za-z0-9._:-` 约束。这直接补上 ADR 0001「自动 key 不落盘」的缺口。取舍见 T6。
+- 确定性派生意味着不需要「记住」随机 key：只要 `job_id` 在，key 就能重算，且符合网关的 1–128 位 `A-Za-z0-9._:-` 约束。`wop_call_api` 的自动 key 只落值复用（ADR 0001），意图工具用确定性派生补上重试自动复用同一键的缺口。取舍见 T6。
 - 读请求（各 query 接口）不带 `Idempotency-Key`：网关对读不强制，带了反而与写键空间混淆。取舍见 T7。
 
 ### 4.6 脱敏规则
@@ -741,7 +742,7 @@ stdio 传输下服务端不能强塞一条消息给模型：工具结果只能�
 | T3 | 全局 HEAD 加每任务 `job.json` 两层 | 开局要一份小而全的快照，下钻要单个任务的完整状态；两层各自原子替换 | 只有 HEAD：任务一多文件膨胀，每次轮询都要重写；只有 `job.json`：`wop_resume` 得读几十个文件才能汇总 |
 | T4 | journal 用递增 `seq`，8 MiB 分片轮转 | `seq` 是稳定的证据坐标，追加写最便宜 | SQLite：查询更强，但多一层依赖，「直接 `grep` 原始流水」的透明度没了；单文件不轮转：无限增长 |
 | T5 | 发送前先把任务置为 `unknown` | 崩溃点无法区分「发送前」与「发送后」，按可能已发出处理最安全 | 先发送后落盘（ADR 0001 现状）：崩溃后没有任何记录；置为 `sending`：恢复时还得猜 |
-| T6 | 网关幂等键确定性派生 `wopmcp.<job_id>.<step>` | 重试必然得到同一个键，不依赖进程内存 | 沿用 `uuid4().hex`：不落盘，重试换新键，可能重复写；直接用 `batchNo`：不是每个写接口都有业务幂等键，长度与字符集也不受控 |
+| T6 | 网关幂等键确定性派生 `wopmcp.<job_id>.<step>` | 重试必然得到同一个键，不依赖进程内存 | 沿用 `uuid4().hex`：只落值不派生，重试换新键，可能重复写；直接用 `batchNo`：不是每个写接口都有业务幂等键，长度与字符集也不受控 |
 | T7 | 读请求不带 `Idempotency-Key` | 网关只对写要求，带上没有收益 | 读写都带：多此一举，且与 `wop_call_api` 现状不一致 |
 | T8 | 事件交付取 deliver-once 加指纹合并，不做显式 ACK | stdio 下返回即送达；崩溃重投窗口极窄，`event_id` 足以去重 | at-least-once 加 `wop_ack`：更严格，但每条事件多一轮调用；只存不推：回到轮询 |
 | T9 | piggyback 只挂新意图工具 | 既有返回是对外契约 | 在 `wop_call_api` 返回里追加：破坏调用方的 `json.loads`；只在 `wop_resume` 里排空：排空机会太少 |
