@@ -316,25 +316,32 @@ def _initial_head() -> dict:
             "next_recommended_action": None, "reminders_shown": {}}
 
 
+def _journal_locked(bucket: Path, salt: bytes, build, head_hook=None) -> int:
+    """桶锁内提交一行 journal 并替换 HEAD；head_hook 在 journal fsync 后、HEAD 替换前执行。"""
+    head = _read_head(bucket)
+    cursor = head.get("raw_cursor")
+    cursor = cursor if isinstance(cursor, int) else 0
+    _repair(bucket, salt, cursor)
+    shards = _shards(bucket / "journal")
+    tail = _tail(shards[-1])[1] if shards else None
+    seq = max(tail or 0, cursor) + 1
+    extra = build(seq, bucket, salt)
+    row = {"seq": seq, "ts": _now(), "tool": "wop_call_api", "job_id": None, "step": None, "trace_id": None, **extra}
+    if not shards or shards[-1].stat().st_size >= SHARD_BYTES:
+        shards.append(bucket / "journal" / f"{seq:06d}.jsonl")
+    _append(shards[-1], _encode(row, salt))
+    head.update(raw_cursor=seq, updated_at=row["ts"])
+    if head_hook is not None:
+        head = head_hook(head) or head
+    _replace(bucket / "HEAD.json", json.dumps(head, ensure_ascii=False, indent=2).encode())
+    return seq
+
+
 def _commit(build) -> int:
     """一次原子提交（桶锁内）：修残尾 → 定 seq → 追加并 fsync → 替换 HEAD；返回本次 seq。"""
     bucket, salt = _account()
     with _locked(bucket / "LOCK"):
-        head = _read_head(bucket)
-        cursor = head.get("raw_cursor")
-        cursor = cursor if isinstance(cursor, int) else 0
-        _repair(bucket, salt, cursor)
-        shards = _shards(bucket / "journal")
-        tail = _tail(shards[-1])[1] if shards else None
-        seq = max(tail or 0, cursor) + 1
-        extra = build(seq, bucket, salt)
-        row = {"seq": seq, "ts": _now(), "tool": "wop_call_api", "job_id": None, "step": None, "trace_id": None, **extra}
-        if not shards or shards[-1].stat().st_size >= SHARD_BYTES:
-            shards.append(bucket / "journal" / f"{seq:06d}.jsonl")
-        _append(shards[-1], _encode(row, salt))
-        head.update(raw_cursor=seq, updated_at=row["ts"])
-        _replace(bucket / "HEAD.json", json.dumps(head, ensure_ascii=False, indent=2).encode())
-    return seq
+        return _journal_locked(bucket, salt, build)
 
 
 def _now() -> int:
