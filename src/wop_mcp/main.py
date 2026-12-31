@@ -191,10 +191,10 @@ def wop_call_api(
     elif idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
     key_source = "explicit" if idempotency_key else "auto" if "Idempotency-Key" in headers else "none"
-    span = records.CallSpan(api_path, idempotency_key or None, key_source, body)
+    span = records.CallSpan(api_path, headers.get("Idempotency-Key"), key_source, body)
     try:
         with span:
-            span.response = http_utils.call_api("POST", gateway + api_path, body=body, headers=headers)
+            span.response, span.status = http_utils.call_api_response("POST", gateway + api_path, body=body, headers=headers)
     except http_utils.ApiCallError as exc:
         return str(exc)
     return span.response

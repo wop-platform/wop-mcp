@@ -30,7 +30,9 @@ class Harness:
         monkeypatch.setenv("WOP_GATEWAY_URL", GATEWAY)
         monkeypatch.setenv("WOP_TOKEN", TOKEN)
         monkeypatch.setattr(wop_main.http_utils, "call_api", self)
+        monkeypatch.setattr(wop_main.http_utils, "call_api_response", self.call_api_response, raising=False)
         self.reply: object = "{}"
+        self.status = 200
         self.calls: list[dict] = []
 
     @property
@@ -48,6 +50,9 @@ class Harness:
         if isinstance(self.reply, BaseException):
             raise self.reply
         return self.reply
+
+    def call_api_response(self, method, url, body="", headers=None, timeout=None):
+        return self(method, url, body=body, headers=headers, timeout=timeout), self.status
 
     def fp(self, value: str) -> str:
         """§4.6 指纹：带本地盐的 HMAC-SHA256 取前 6 位十六进制。"""

@@ -25,9 +25,9 @@ def _capture_call(monkeypatch):
     def fake_call(method, url, body="", headers=None, timeout=None):
         cap.clear()
         cap.update(method=method, url=url, body=body, headers=dict(headers or {}))
-        return "{}"
+        return "{}", 200
 
-    monkeypatch.setattr(wop_main.http_utils, "call_api", fake_call)
+    monkeypatch.setattr(wop_main.http_utils, "call_api_response", fake_call)
     return cap
 
 
@@ -292,6 +292,7 @@ def test_call_api_non_utf8_body_decoded_with_replace(monkeypatch):
 class _FakeResponse:
     def __init__(self, payload: bytes):
         self._payload = payload
+        self.status = 200
 
     def read(self, size: int = -1) -> bytes:
         if size is None or size < 0:

@@ -207,7 +207,7 @@ def _forbid_call(monkeypatch):
     def fake_call(*args, **kwargs):
         raise AssertionError("守卫分支不得发起网关调用")
 
-    monkeypatch.setattr(wop_main.http_utils, "call_api", fake_call)
+    monkeypatch.setattr(wop_main.http_utils, "call_api_response", fake_call)
 
 
 def test_call_api_write_without_key_generates_fresh_uuid_each_call(monkeypatch):
@@ -216,9 +216,9 @@ def test_call_api_write_without_key_generates_fresh_uuid_each_call(monkeypatch):
 
     def fake_call(method, url, body="", headers=None, timeout=None):
         keys.append(headers["Idempotency-Key"])
-        return "ok"
+        return "ok", 200
 
-    monkeypatch.setattr(wop_main.http_utils, "call_api", fake_call)
+    monkeypatch.setattr(wop_main.http_utils, "call_api_response", fake_call)
     wop_main.wop_call_api("/logistics/order/create")
     wop_main.wop_call_api("/logistics/order/create")
     assert all(wop_main.IDEMPOTENCY_KEY_PATTERN.fullmatch(k) for k in keys)
@@ -247,9 +247,9 @@ def test_call_api_strips_bearer_prefix_from_token(monkeypatch):
 
     def fake_call(method, url, body="", headers=None, timeout=None):
         captured["auth"] = headers["Authorization"]
-        return "ok"
+        return "ok", 200
 
-    monkeypatch.setattr(wop_main.http_utils, "call_api", fake_call)
+    monkeypatch.setattr(wop_main.http_utils, "call_api_response", fake_call)
     wop_main.wop_call_api("/logistics/order/create", idempotency_key="k")
     assert captured["auth"] == "Bearer sk-wop-" + "a" * 43
 
@@ -270,9 +270,9 @@ def test_call_api_uses_env_gateway_and_bearer_token(monkeypatch):
 
     def fake_call(method, url, body="", headers=None, timeout=None):
         captured.update(method=method, url=url, body=body, headers=headers)
-        return '{"ok":true}'
+        return '{"ok":true}', 200
 
-    monkeypatch.setattr(wop_main.http_utils, "call_api", fake_call)
+    monkeypatch.setattr(wop_main.http_utils, "call_api_response", fake_call)
     result = wop_main.wop_call_api(
         "logistics/order/create", body='{"orderNo":"A1"}', idempotency_key="order-1"
     )
@@ -291,9 +291,9 @@ def test_call_api_get_is_sent_as_post_without_idempotency_key(monkeypatch):
 
     def fake_call(method, url, body="", headers=None, timeout=None):
         captured.update(method=method, headers=headers)
-        return "ok"
+        return "ok", 200
 
-    monkeypatch.setattr(wop_main.http_utils, "call_api", fake_call)
+    monkeypatch.setattr(wop_main.http_utils, "call_api_response", fake_call)
     result = wop_main.wop_call_api("/logistics/order/query", method="get")
     assert result == "ok"
     assert captured["method"] == "POST"
@@ -306,5 +306,5 @@ def test_call_api_error_returns_string(monkeypatch):
     def fake_call(*args, **kwargs):
         raise http_utils.ApiCallError("HTTP 403 url=x 响应=OP_GW_1033")
 
-    monkeypatch.setattr(wop_main.http_utils, "call_api", fake_call)
+    monkeypatch.setattr(wop_main.http_utils, "call_api_response", fake_call)
     assert "OP_GW_1033" in wop_main.wop_call_api("/logistics/order/create", idempotency_key="k")
