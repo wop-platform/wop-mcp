@@ -205,13 +205,69 @@ def test_elicitation_reject_and_decline(harness, action, decision):
     types = [row["type"] for row in harness.rows()]
     assert types == ["approval_opened", "approval_rejected"]
     assert _head()["pending_approvals"] == []
-    # 同一请求被拒后，TTL 内不能换个客户端口径重开或重发
-    ctx2 = FakeCtx("accept", "APPROVE")
-    res2 = send(ctx2, proceed=True)
-    assert res2["status"] == "rejected"
+    # 同一请求被拒后，同参再调（换个客户端口径也行）会重新开审批单；新单批准前不发送
+    res2 = send(None, proceed=True)
+    assert res2["status"] == "awaiting_approval"
+    assert res2["data"]["approval_id"] != aid
+    assert load_approval(harness, res2["data"]["approval_id"])["status"] == "pending"
     assert harness.calls == []
-    assert ctx2.messages == []
-    assert len(list((harness.bucket() / "approvals").glob("*.json"))) == 1
+    assert load_approval(harness, aid)["status"] == "rejected"
+    assert len(list((harness.bucket() / "approvals").glob("*.json"))) == 2
+
+
+def _reject_first(harness, mode) -> str:
+    """经指定通道把首个审批单置为 rejected，返回其 approval_id。"""
+    if mode == "decision_file":
+        aid = send(None)["data"]["approval_id"]
+        write_decision(harness, aid, "REJECT", after=opened_ts(load_approval(harness, aid)))
+        assert send(None)["status"] == "rejected"
+    else:
+        aid = send(FakeCtx(*mode))["data"]["approval_id"]
+        assert load_approval(harness, aid)["status"] == "rejected"
+    return aid
+
+
+@pytest.mark.parametrize("mode", [("accept", "REJECT"), ("decline", None), "decision_file"],
+                         ids=["elicit-reject", "decline", "decision-file"])
+def test_rejected_same_params_reopens_and_resends_with_same_key(harness, mode):
+    harness.seed()
+    aid1 = _reject_first(harness, mode)
+    harness.reply = '{"code":"0000"}'
+    reopened = send(FakeCtx("cancel"))
+    assert reopened["status"] == "awaiting_approval"
+    aid2 = reopened["data"]["approval_id"]
+    assert aid2 != aid1 and load_approval(harness, aid2)["status"] == "pending"
+    sent = send(FakeCtx("accept", "APPROVE"))
+    assert sent["status"] == "sent" and sent["data"]["approval_id"] == aid2
+    assert sent["data"]["response"] == {"code": "0000"} and sent["data"]["http_status"] == 200
+    assert [call["headers"]["Idempotency-Key"] for call in harness.calls] == [GATEWAY_CALL["idempotency_key"]]
+    assert load_approval(harness, aid2)["status"] == "consumed"
+    assert load_approval(harness, aid1)["status"] == "rejected"
+    journal = [(row["type"], row["approval_id"]) for row in harness.rows()]
+    assert ("approval_rejected", aid1) in journal and ("approval_opened", aid2) in journal
+
+
+def test_consumed_same_params_neither_resends_nor_reopens(harness):
+    harness.seed()
+    aid = send(FakeCtx("accept", "APPROVE"))["data"]["approval_id"]
+    ctx = FakeCtx("accept", "APPROVE")
+    again = send(ctx, proceed=True)
+    assert again["status"] == "consumed" and again["data"]["approval_id"] == aid
+    assert ctx.messages == []
+    assert len(harness.calls) == 1
+    assert [row["type"] for row in harness.rows()].count("approval_opened") == 1
+
+
+@pytest.mark.parametrize("method", ["PUT", "PATCH"])
+def test_send_uses_method_bound_in_mac(harness, method):
+    harness.seed()
+    res = send(FakeCtx("accept", "APPROVE"), method=method)
+    assert res["status"] == "sent"
+    rec = load_approval(harness, res["data"]["approval_id"])
+    mac = approvals().request_mac(GATEWAY_CALL["api_path"], method, GATEWAY_CALL["idempotency_key"],
+                                  GATEWAY_CALL["body"], harness.salt)
+    assert rec["request_mac"] == mac
+    assert [call["method"] for call in harness.calls] == [method]
 
 
 def test_elicitation_cancel_keeps_pending(harness):
@@ -262,8 +318,7 @@ def test_elicitation_exception_degrades_w1_blocks_w3(harness, monkeypatch, tmp_p
     assert all(item not in {"pending", "approved"} for item in statuses)
     ctx4 = FakeCtx("accept", "APPROVE")
     res4 = send(ctx4, proceed=True, **W3_CALL)
-    assert res4["status"] in {"blocked", "rejected"}
-    assert harness.calls == []
+    assert res4["status"] == "sent" and len(harness.calls) == 1
 
 
 def test_ttl_expiry_marks_expired_and_requires_new_approval(harness, monkeypatch):
