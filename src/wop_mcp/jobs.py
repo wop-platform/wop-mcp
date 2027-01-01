@@ -126,7 +126,7 @@ def settle_send_locked(bucket, salt, prep: dict, status, text, failed, elapsed: 
     """桶锁内：校验发送租约仍归本次发送 → 写 response_received/request_failed → 推进状态；失约只记 lease_rejected。"""
     job_id, seq_prep, at = prep["job_id"], prep["seq_prep"], now()
     job = load(bucket, job_id)
-    if job is None or (job.get("lease") or {}).get("owner") != prep["token"]:
+    if job is None or (job.get("lease") or {}).get("owner") != prep["token"] or (job.get("lease") or {}).get("until", 0) <= at:  # 租约过期即失约，不论是否已被接管
         _emit_locked(bucket, salt, {"type": "lease_rejected", "tool": tool, "job_id": job_id, "pair_seq": seq_prep, "approval_id": approval_id, "request_mac": request_mac})
         return {"lease_lost": True, "job": job, "value": None}
     common = {"tool": tool, "job_id": job_id, "pair_seq": seq_prep, "elapsed_ms": elapsed, "approval_id": approval_id, "request_mac": request_mac}
@@ -270,7 +270,7 @@ def tick(bucket=None, adapter=None, *, at: float | None = None, limit: int = MAX
         return []
     at = now() if at is None else at
     due = [j for j in _all_jobs(bucket) if j.get("state") in POLLABLE and (
-        (j.get("ttl_at") is not None and j["ttl_at"] <= at) or (j.get("next_check_at") is not None and j["next_check_at"] <= at))]
+        (j.get("ttl_at") is not None and j["ttl_at"] <= at) or (j.get("next_check_at") or 0) <= at)]  # next_check_at 为空（如崩溃后未修复的 unknown）视为到期，否则要等到 TTL
     due.sort(key=lambda j: (j.get("next_check_at") or 0, j["job_id"]))
     out, polled = [], 0
     for job in due:

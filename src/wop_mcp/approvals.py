@@ -369,7 +369,7 @@ def _deliver(bucket, salt, rec: dict | None, p: dict, mac: str, level: str, on_r
         aid = cur["approval_id"] if cur is not None else None
         out = jobs.settle_send_locked(bucket, salt, prep, status, text, failed, elapsed, tool=p["tool"], approval_id=aid, request_mac=mac, on_response=on_response)
         if out["lease_lost"]:
-            return _result("lease_lost", job_id, level, aid, message="发送租约已被接管，结果由接管方对账")
+            return _result("lease_lost", job_id, level, aid, message="发送租约已过期或被接管，结果待对账")
         if status is None:
             return _failed_result(job_id, cur, None, None, level)
         if isinstance(status, int) and 200 <= status < 300:
