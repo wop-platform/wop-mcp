@@ -6,6 +6,7 @@ import multiprocessing as mp
 import os
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -237,6 +238,7 @@ def _child_proceed(barrier, queue, hits_path):
             os.fsync(fd)
         finally:
             os.close(fd)
+        time.sleep(0.4)  # 撑开 HTTP 在途窗口：并发的第二个 proceed 看到发送租约持有时不得再发
         return http_utils.ApiResponse('{"code":"OK"}', 200)
 
     http_utils.call_api_response = fake
@@ -275,7 +277,8 @@ def test_concurrent_proceed_sends_once(harness, tmp_path):
         proc.join(30)
     assert [proc.exitcode for proc in procs] == [0, 0]
     statuses = {queue.get(timeout=5), queue.get(timeout=5)}
-    assert statuses == {"sent", "consumed"}
+    # 发送租约在途：另一并发 proceed 不重复发 HTTP，返回 unknown（结果待对账）而非 consumed
+    assert statuses == {"sent", "unknown"}
     assert hits.read_text(encoding="utf-8").splitlines() == ["hit"]
     final = load_approval(harness, aid)
     assert final["status"] == "consumed" and final["send_count"] == 1

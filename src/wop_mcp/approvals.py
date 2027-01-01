@@ -9,14 +9,13 @@ import os
 import re
 import secrets
 import stat
-import time
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 
-from . import config, http_utils, records
+from . import config, jobs, records
 
 TTL_SECONDS = {"W0": 0, "W1": 600, "W2": 600, "W3": 300}
 LEVELS = (
@@ -209,7 +208,7 @@ def _transition_locked(bucket, salt, rec: dict, status: str) -> dict:
 
     def hook(head):
         _save_record(bucket, new)
-        return _sync_pending(head, new)
+        return jobs.on_approval(_sync_pending(head, new), bucket, new)
 
     _emit_locked(bucket, salt, _approval_row(new, EVENT[status]), hook=hook)
     return new
@@ -250,7 +249,7 @@ def _open_locked(bucket, salt, p: dict, mac: str, level: str, channel: str) -> d
 
     def hook(head):
         _save_record(bucket, rec)
-        return _sync_pending(head, rec)
+        return jobs.on_approval(_sync_pending(head, rec), bucket, rec)
 
     _emit_locked(bucket, salt, _approval_row(rec, "approval_opened"), hook=hook)
     return rec
@@ -343,58 +342,42 @@ def _failed_result(job_id: str, rec: dict | None, status: int | None, value, lev
     return _result("failed", job_id, level, rec["approval_id"] if rec else None, **extra)
 
 
-def _deliver_locked(bucket, salt, rec: dict | None, p: dict, mac: str, level: str) -> dict:
-    job_id, tool = p["job_id"], p["tool"]
-    if rec is not None:
-        now = _utcnow()
-        if rec.get("status") != "approved" or rec.get("request_mac") != mac:
-            return _status_result(job_id, rec)
-        if now >= _parse_iso(rec["expires_at"]):
-            rec = _transition_locked(bucket, salt, rec, "expired")
-            return _status_result(job_id, rec)
-        rec = {**rec, "send_count": int(rec.get("send_count", 0)) + 1}
-    prepared = records._prepared(p["body"], salt)
-    base = {"type": "request_prepared", "tool": tool, "job_id": job_id,
-            "api_path": p["api_path"], "method": p["method"], "idempotency_key": p["idempotency_key"],
-            "request_mac": mac, "approval_id": rec["approval_id"] if rec else None}
-    prep_hook = (lambda head: (_save_record(bucket, rec), head)[1]) if rec is not None else None
-    start = time.monotonic()
-    seq_prep = _emit_locked(bucket, salt, base,
-                            maker=lambda seq, b, s: records._inline(b, seq, "request", "request_bytes", prepared),
-                            hook=prep_hook)
-    headers = {"Authorization": f"Bearer {p['token']}", "Idempotency-Key": p["idempotency_key"]}
-    status, response_text, failed = None, None, None
-    try:
-        response_text, status = http_utils.call_api_response(p["method"], p["gateway"] + p["api_path"],
-                                                              body=p["body"], headers=headers)
-    except http_utils.ApiCallError as exc:
-        failed, status = exc, getattr(exc, "status", None)
-        if status is not None:
-            response_text = getattr(exc, "body", None)
-    except Exception as exc:
-        failed = exc
-    elapsed = int((time.monotonic() - start) * 1000)
-    if status is None:
-        error = records._scrub(f"{type(failed).__name__}: {failed}", salt)[:records.ERROR_CHARS]
-        _emit_locked(bucket, salt, {
-            "type": "request_failed", "tool": tool, "job_id": job_id, "pair_seq": seq_prep,
-            "http_status": None, "elapsed_ms": elapsed, "error_class": type(failed).__name__,
-            "error": error, "request_mac": mac, "approval_id": rec["approval_id"] if rec else None})
-        return _failed_result(job_id, rec, None, None, level)
-    value, compact, size = records._prepared(response_text, salt)
-    code = value.get("code") if isinstance(value, dict) else None
-    trace = value.get("traceId") if isinstance(value, dict) else None
-    row = {"type": "response_received", "tool": tool, "job_id": job_id, "pair_seq": seq_prep,
-           "elapsed_ms": elapsed, "http_status": status, "code": code, "trace_id": trace,
-           "request_mac": mac, "approval_id": rec["approval_id"] if rec else None}
-    _emit_locked(bucket, salt, row,
-                 maker=lambda seq, b, s: records._inline(b, seq, "response", "response_bytes",
-                                                         (value, compact, size)))
-    if isinstance(status, int) and 200 <= status < 300:
-        if rec is not None:
-            rec = _transition_locked(bucket, salt, rec, "consumed")
-        return _sent_result(job_id, rec, status, value, level)
-    return _failed_result(job_id, rec, status, value, level)
+def _deliver(bucket, salt, rec: dict | None, p: dict, mac: str, level: str, on_response=None) -> dict:
+    """持锁准备 → 放锁 HTTP → 持锁落账并校验租约；审批校验/过期检查/在途拒绝都在 begin 里做。"""
+    job_id, state = p["job_id"], {"rec": rec}
+    def begin() -> dict:
+        cur = _reload(bucket, rec["approval_id"]) or rec if rec is not None else None
+        if cur is not None:
+            if cur.get("status") != "approved" or cur.get("request_mac") != mac:
+                return {"result": _status_result(job_id, cur)}
+            if _utcnow() >= _parse_iso(cur["expires_at"]):
+                cur = _transition_locked(bucket, salt, cur, "expired")
+                return {"result": _status_result(job_id, cur)}
+            cur = {**cur, "send_count": int(cur.get("send_count", 0)) + 1}
+            state["rec"] = cur
+        aid = cur["approval_id"] if cur is not None else None
+        hook = (lambda head: (_save_record(bucket, cur), head)[1]) if cur is not None else None
+        prep = jobs.prepare_send_locked(bucket, salt, p, mac, approval_id=aid, hook=hook)
+        if "refused" not in prep:
+            return prep
+        why, job = prep["refused"]
+        if why == "in_flight":
+            return {"result": _result("unknown", job_id, level, aid, in_progress=True, message="同一请求的发送正在进行中，结果待对账")}
+        return {"result": _result("terminal", job_id, level, aid, job_state=job.get("state"), message="任务已终结，不重复发送")}
+    def settle(prep, status, text, failed, elapsed) -> dict:
+        cur = state["rec"]
+        aid = cur["approval_id"] if cur is not None else None
+        out = jobs.settle_send_locked(bucket, salt, prep, status, text, failed, elapsed, tool=p["tool"], approval_id=aid, request_mac=mac, on_response=on_response)
+        if out["lease_lost"]:
+            return _result("lease_lost", job_id, level, aid, message="发送租约已被接管，结果由接管方对账")
+        if status is None:
+            return _failed_result(job_id, cur, None, None, level)
+        if isinstance(status, int) and 200 <= status < 300:
+            if cur is not None:
+                _transition_locked(bucket, salt, cur, "consumed")
+            return _sent_result(job_id, cur, status, out["value"], level)
+        return _failed_result(job_id, cur, status, out["value"], level)
+    return jobs.submit(bucket, begin, settle)
 
 
 def _prepare_locked(bucket, salt, p: dict, mac: str, level: str, capable: bool, proceed: bool) -> dict:
@@ -406,12 +389,12 @@ def _prepare_locked(bucket, salt, p: dict, mac: str, level: str, capable: bool, 
     if rec["status"] == "approved":
         if not proceed:
             return {"kind": "result", "result": _approved_result(p["job_id"], rec)}
-        return {"kind": "result", "result": _deliver_locked(bucket, salt, rec, p, mac, level)}
+        return {"kind": "deliver", "rec": rec}
     decision = _read_decision(bucket, rec) if level != "W3" else None
     if decision == "APPROVE":
         rec = _transition_locked(bucket, salt, rec, "approved")
         if proceed:
-            return {"kind": "result", "result": _deliver_locked(bucket, salt, rec, p, mac, level)}
+            return {"kind": "deliver", "rec": rec}
         return {"kind": "result", "result": _approved_result(p["job_id"], rec)}
     if decision == "REJECT":
         rec = _transition_locked(bucket, salt, rec, "rejected")
@@ -427,27 +410,26 @@ def _after_elicit_error(bucket, salt, rec: dict, p: dict, mac: str, level: str, 
         if cur["status"] == "pending":
             if level == "W3":
                 _transition_locked(bucket, salt, cur, "rejected")
-                return _blocked(p["job_id"])
+                return {"kind": "result", "result": _blocked(p["job_id"])}
             cur = {**cur, "channel": "decision_file"}
             _save_record(bucket, cur)
-            return _awaiting_result(p["job_id"], cur)
+            return {"kind": "result", "result": _awaiting_result(p["job_id"], cur)}
+        if cur["status"] == "approved" and proceed:
+            return {"kind": "deliver", "rec": cur}
         if cur["status"] == "approved":
-            if proceed:
-                return _deliver_locked(bucket, salt, cur, p, mac, level)
-            return _approved_result(p["job_id"], cur)
-        return _status_result(p["job_id"], cur)
+            return {"kind": "result", "result": _approved_result(p["job_id"], cur)}
+        return {"kind": "result", "result": _status_result(p["job_id"], cur)}
 
 
 async def send_write(ctx=None, *, tool: str, job_id: str, api_path: str, method: str = "POST",
-                     body: str = "{}", idempotency_key: str, proceed: bool = False) -> dict:
+                     body: str = "{}", idempotency_key: str, proceed: bool = False, on_response=None) -> dict:
     """统一写发送函数：分级 → 审批（elicitation / 决定文件降级）→ 校验 MAC 后发送。"""
     p = _validate(tool, job_id, api_path, method, body, idempotency_key)
     bucket, salt = records._account()
     level = level_for(p["api_path"])
     mac = request_mac(p["api_path"], p["method"], p["idempotency_key"], p["body"], salt)
     if level == "W0":
-        with records._locked(bucket / "LOCK"):
-            return _deliver_locked(bucket, salt, None, p, mac, level)
+        return _deliver(bucket, salt, None, p, mac, level, on_response)
     capable = _capable(ctx)
     if level == "W3" and not capable:
         return _blocked(job_id)
@@ -455,11 +437,16 @@ async def send_write(ctx=None, *, tool: str, job_id: str, api_path: str, method:
         step = _prepare_locked(bucket, salt, p, mac, level, capable, proceed)
     if step["kind"] == "result":
         return step["result"]
+    if step["kind"] == "deliver":
+        return _deliver(bucket, salt, step["rec"], p, mac, level, on_response)
     rec = step["rec"]
     try:
         result = await ctx.elicit(rec["summary"], Decision)
     except Exception:
-        return _after_elicit_error(bucket, salt, rec, p, mac, level, proceed)
+        step = _after_elicit_error(bucket, salt, rec, p, mac, level, proceed)
+        if step["kind"] == "result":
+            return step["result"]
+        return _deliver(bucket, salt, step["rec"], p, mac, level, on_response)
     action = getattr(result, "action", None)
     decision = None
     if action == "accept":
@@ -470,13 +457,19 @@ async def send_write(ctx=None, *, tool: str, job_id: str, api_path: str, method:
         if cur["status"] == "pending":
             if decision == "APPROVE":
                 cur = _transition_locked(bucket, salt, cur, "approved")
-                return _deliver_locked(bucket, salt, cur, p, mac, level)
-            if decision == "REJECT" or action == "decline":
+                step = {"kind": "deliver", "rec": cur}
+            elif decision == "REJECT" or action == "decline":
                 cur = _transition_locked(bucket, salt, cur, "rejected")
-                return _status_result(job_id, cur)
-            return _awaiting_result(job_id, cur)
-        if cur["status"] == "approved":
+                step = {"kind": "result", "result": _status_result(job_id, cur)}
+            else:
+                step = {"kind": "result", "result": _awaiting_result(job_id, cur)}
+        elif cur["status"] == "approved":
             if proceed or decision == "APPROVE":
-                return _deliver_locked(bucket, salt, cur, p, mac, level)
-            return _approved_result(job_id, cur)
-        return _status_result(job_id, cur)
+                step = {"kind": "deliver", "rec": cur}
+            else:
+                step = {"kind": "result", "result": _approved_result(job_id, cur)}
+        else:
+            step = {"kind": "result", "result": _status_result(job_id, cur)}
+    if step["kind"] == "result":
+        return step["result"]
+    return _deliver(bucket, salt, step["rec"], p, mac, level, on_response)
