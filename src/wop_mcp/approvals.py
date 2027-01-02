@@ -31,7 +31,7 @@ TOKEN_RE = re.compile(r"sk-wop-[0-9A-Za-z]{43}")
 KEY_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 JOB_RE = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 AID_RE = re.compile(r"apr_[0-9a-f]{8}")
-ALLOWED_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+ALLOWED_METHODS = {"POST"}
 MAX_BODY_BYTES = 1024 * 1024
 MAX_DECISION_BYTES = 64
 EVENT = {"approved": "approval_approved", "rejected": "approval_rejected",
@@ -271,7 +271,7 @@ def _find_locked(bucket, salt, mac: str):
     active = [r for r in matching if r.get("status") in ("pending", "approved")]
     if active:
         return "active", active[-1]
-    terminal = [r for r in matching if r.get("status") in ("rejected", "consumed")]
+    terminal = [r for r in matching if r.get("status") == "consumed"]
     if terminal:
         return "terminal", terminal[-1]
     return None, None
@@ -365,7 +365,7 @@ def _deliver_locked(bucket, salt, rec: dict | None, p: dict, mac: str, level: st
     headers = {"Authorization": f"Bearer {p['token']}", "Idempotency-Key": p["idempotency_key"]}
     status, response_text, failed = None, None, None
     try:
-        response_text, status = http_utils.call_api_response("POST", p["gateway"] + p["api_path"],
+        response_text, status = http_utils.call_api_response(p["method"], p["gateway"] + p["api_path"],
                                                               body=p["body"], headers=headers)
     except http_utils.ApiCallError as exc:
         failed, status = exc, getattr(exc, "status", None)
