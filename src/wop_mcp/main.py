@@ -16,7 +16,7 @@ from typing import Any, Dict
 
 from mcp.server import MCPServer
 
-from . import __version__, config, http_utils, records
+from . import __version__, config, http_utils, jobs, records
 from .doc_center import (
     ApiAmbiguousError,
     ApiNotFoundError,
@@ -214,7 +214,15 @@ def main() -> None:
     )
     parser.add_argument("--version", action="version", version=f"wop-mcp {__version__}")
     parser.parse_args()
-    mcp.run(transport="stdio")
+    try:
+        jobs.recover()
+    except Exception as exc:
+        records._say(f"启动对账失败：{type(exc).__name__}")
+    ticker = jobs.Ticker().start()
+    try:
+        mcp.run(transport="stdio")
+    finally:
+        ticker.stop()
 
 
 if __name__ == "__main__":
