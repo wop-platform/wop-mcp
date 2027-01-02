@@ -418,7 +418,8 @@ ${WOP_RECORD_DIR:-~/.wop-mcp/records}/        # 0700
 - **绑定的是请求，不是会话。** 发送前重算 MAC，与审批单不一致就不发。审批后改任何一个参数，MAC 就变，必须重新审批。
 - **请求原文只在内存里**（§4.6 不允许落原文），磁盘上只有脱敏摘要和 `request_mac`（T41）。进程重启后原文不在了：模型用相同参数再调一次意图工具，工具算出同一个 `request_mac`，TTL 内直接认领原审批单，不必重批；参数不同就是一次新审批。
 - **TTL 内允许重试**：同 MAC 的发送失败可以重试（`send_count++`），收到受理响应后置 `consumed`（T34）。超 TTL → `expired`，推事件 `approval.expired`。
-- **被拒允许重批，保留同幂等键（不限 TTL）**：`rejected` 不是终态，同一 `request_mac` 被拒后同参再调即重新开一张审批单（旧 `rejected` 审批单与 journal 行保留），通过后仍以原 `idempotency_key`、按 MAC 内绑定的 `method` 发送；「不限 TTL」指重批本身不限被拒后多久提出，新审批单仍有自己的 `expires_at`，`consumed` 也仍是阻断终态（同参再调不开单、不发送）。
+- **发送按 MAC 内绑定的 `method`，当前仅允许 `POST`**：审批发送用 `p["method"]`；`ALLOWED_METHODS` 暂只含 `POST`，非 POST 在开审批单前即被拒（`ValueError("method 不合法")`）。网关当前仅支持 POST、非 POST 一律 405，等网关放开非 POST 再扩（见 ADR 0001）。
+- **被拒允许重批，保留同幂等键（不限 TTL）**：`rejected` 不是终态（owner 01-02 确认），同一 `request_mac` 被拒后同参再调即重新开一张审批单（旧 `rejected` 审批单与 journal 行保留），通过后仍以原 `idempotency_key`、按 MAC 内绑定的 `method` 发送；含 W3 elicitation 出错落盘的 `rejected`（换可用客户端同参重批可发出，不降级决定文件）；「不限 TTL」指重批本身不限被拒后多久提出，新审批单仍有自己的 `expires_at`，`consumed` 也仍是阻断终态（同参再调不开单、不发送）。
 - 全过程进 journal：`approval_opened` / `approval_approved` / `approval_rejected` / `approval_expired` / `approval_consumed`。
 
 ### 5.4 降级：无 elicitation 时用带外决定文件

@@ -258,16 +258,26 @@ def test_consumed_same_params_neither_resends_nor_reopens(harness):
     assert [row["type"] for row in harness.rows()].count("approval_opened") == 1
 
 
-@pytest.mark.parametrize("method", ["PUT", "PATCH"])
-def test_send_uses_method_bound_in_mac(harness, method):
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE", "GET", "TRACE"])
+def test_non_post_method_rejected_before_opening_approval(harness, method):
     harness.seed()
-    res = send(FakeCtx("accept", "APPROVE"), method=method)
+    with pytest.raises(ValueError, match="method 不合法"):
+        send(FakeCtx("accept", "APPROVE"), method=method)
+    assert harness.calls == []
+    assert harness.rows() == []
+    approvals_dir = harness.bucket() / "approvals"
+    assert not approvals_dir.exists() or not list(approvals_dir.glob("*.json"))
+
+
+def test_send_uses_post_method_bound_in_mac(harness):
+    harness.seed()
+    res = send(FakeCtx("accept", "APPROVE"), method="POST")
     assert res["status"] == "sent"
     rec = load_approval(harness, res["data"]["approval_id"])
-    mac = approvals().request_mac(GATEWAY_CALL["api_path"], method, GATEWAY_CALL["idempotency_key"],
+    mac = approvals().request_mac(GATEWAY_CALL["api_path"], "POST", GATEWAY_CALL["idempotency_key"],
                                   GATEWAY_CALL["body"], harness.salt)
     assert rec["request_mac"] == mac
-    assert [call["method"] for call in harness.calls] == [method]
+    assert [call["method"] for call in harness.calls] == ["POST"]
 
 
 def test_elicitation_cancel_keeps_pending(harness):
@@ -376,10 +386,13 @@ def test_changed_params_after_approval_requires_new_approval(harness):
     rec = load_approval(harness, aid)
     write_decision(harness, aid, "APPROVE", after=opened_ts(rec))
     assert send(None)["status"] == "approved"
+    with pytest.raises(ValueError, match="method 不合法"):
+        send(None, proceed=True, method="PUT")
+    assert harness.calls == []
+    assert load_approval(harness, aid)["status"] == "approved"
     variants = [
         {"body": json.dumps({"batchNo": "B-2"})},
         {"idempotency_key": "wopmcp.job_t1.apply2"},
-        {"method": "PUT"},
         {"api_path": "/staffing/open/v1/sub-mch/apply"},
     ]
     seen = {aid}
